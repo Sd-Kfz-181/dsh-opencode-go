@@ -696,3 +696,46 @@ describe('experimental protocol override', () => {
     expect(result.errors.get(RESPONSES_OVERRIDE_MODEL)).toContain('protocol')
   })
 })
+
+describe('experimental protocol override routing', () => {
+  afterEach(closeMockGateways)
+
+  const user = () => createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'plugin', plugin: 'test' } })
+  const request = (): GenerateOptions => ({
+    provider: 'dsh-opencode-go', model: RESPONSES_OVERRIDE_MODEL, messages: [user()], sessionId: 'override-session' as never,
+  })
+
+  const responsesEvents = (): string[] => [
+    { type: 'response.created', response: { id: 'resp_override' } },
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'msg_override', type: 'message', role: 'assistant', status: 'in_progress', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'override-ok' },
+    { type: 'response.output_item.done', output_index: 0,
+      item: { id: 'msg_override', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'override-ok', annotations: [] }] } },
+    { type: 'response.completed', response: { id: 'resp_override', status: 'completed', output: [{ id: 'msg_override', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'override-ok', annotations: [] }] }],
+      usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+  ].map(event => JSON.stringify(event))
+
+  it('routes a chat-declared model to Responses only while the override is set', async () => {
+    // The listing declares Chat Completions, exactly like deepseek-v4.1-flash today.
+    const body = modelsDocument({ [RESPONSES_OVERRIDE_MODEL]: modelEntry() })
+    const overridden = await mockGateway({ status: 200, body })
+    const adapterWithOverride = new OpencodeGoAdapter({
+      config: () => configOf(overridden.url, { protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' } }),
+      resolveApiKey: async () => 'fixture-key',
+    })
+    overridden.pushCompletions({ events: responsesEvents() })
+    const assembler = new BlockAssembler()
+    for await (const chunk of adapterWithOverride.stream(request())) assembler.push(chunk)
+    expect(overridden.paths.at(-1)).toBe('/responses')
+    expect(assembler.finish.kind).toBe('stop')
+
+    const declared = await mockGateway({ status: 200, body })
+    const adapterWithoutOverride = new OpencodeGoAdapter({
+      config: () => configOf(declared.url),
+      resolveApiKey: async () => 'fixture-key',
+    })
+    declared.pushCompletions({ events: textEvents })
+    for await (const chunk of adapterWithoutOverride.stream(request())) void chunk
+    expect(declared.paths.at(-1)).toBe('/chat/completions')
+  })
+})
