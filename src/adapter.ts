@@ -62,6 +62,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   accountFallback,
   gatewayKeyRejectionTtlMs,
+  REJECTED_KEY_TTL_MS,
 } from './accounts.ts'
 import { FreeBunTransport, OPENCODE_FREE_USER_AGENT } from './free-transport.ts'
 import { FreeChannelState } from './free-channel.ts'
@@ -437,8 +438,6 @@ function withModelLimit(model: Model<Api>, limits: OpencodeGoModelLimits): Model
 export interface GoAccountSettlement {
   seq: number
   generation: number
-  sessionId?: string
-  sessionRevision?: number
   config: OpencodeGoConfig
   ref: string
   notice?: GoAccountSwitch
@@ -475,7 +474,6 @@ export interface OpencodeGoAdapterOptions extends OpencodeGoRequestExecutorOptio
   onBadgeStale?: () => void
   /** Host account-state version for actual requests, captured before asynchronous model discovery. */
   accountGeneration?: () => number
-  sessionAccount?: (sessionId: string, config: OpencodeGoConfig) => { ref: string; revision: number }
   /** Shared by both adapters so account settlement ordering spans both routes. */
   nextCallSequence?: () => number
   /** One outcome for both the displayed notice and the persisted selection. */
@@ -505,8 +503,6 @@ interface OpencodeGoCallSnapshot extends OpencodeGoModelSnapshot {
 /** One logical call's wire identity, shared by all account attempts and SDK cache keys. */
 interface OpencodeGoDispatchSnapshot extends OpencodeGoCallSnapshot {
   sessionId: string
-  routeSessionId?: string
-  sessionAccount?: { ref: string; revision: number }
 }
 
 interface AccountCandidate {
@@ -548,7 +544,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
   private readonly freeChannel: FreeChannelState
 
   /** Per-reference rejection deadlines, isolated by the gateway that rejected it. */
-  private readonly rejectedKeys = new Map<string, Map<string, { until: number; reason: GoAccountSwitch['reason'] }>>()
+  private readonly rejectedKeys = new Map<string, Map<string, number>>()
   /**
    * Reference updates invalidate rejections from attempts using an older key.
    * Values are globally monotonic epochs, so pruning never reuses a version.
@@ -791,10 +787,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
 
   private async *dispatch(options: GenerateOptions, seq: number, prepared?: OpencodeGoCallSnapshot): AsyncIterable<StreamChunk> {
     const captured = prepared ?? { generation: this.options.accountGeneration?.() ?? 0, config: structuredClone(this.options.config()) }
-    const routeSessionId = options.sessionId === undefined ? undefined : String(options.sessionId) || undefined
-    const sessionId = opencodeSessionValue(routeSessionId)
-    const sessionAccount = routeSessionId && this.source === 'go'
-      ? this.options.sessionAccount?.(routeSessionId, captured.config) : undefined
+    const sessionId = opencodeSessionValue(options.sessionId === undefined ? undefined : String(options.sessionId))
     using whole = deadline(options.signal, captured.config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 'LLM_REQUEST_TIMEOUT')
     try {
       if (this.source === 'free') {
@@ -805,7 +798,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
         generation: captured.generation,
         ...await this.modelSnapshot(options.model, whole.signal, captured.config),
       }
-      for await (const chunk of this.streamAccounts({ ...options, signal: whole.signal }, { ...snapshot, sessionId, routeSessionId, sessionAccount }, seq)) {
+      for await (const chunk of this.streamAccounts({ ...options, signal: whole.signal }, { ...snapshot, sessionId }, seq)) {
         yield chunk
       }
     } catch (error) {
@@ -838,7 +831,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
     if (this.source === 'go' && accounts.length === 0) throw new LlmError('OpenCode Go has no accounts', 'MISSING_CREDENTIAL')
     // The preferred reference resolves through accountRefOf: an empty string
     // keeps the default reference's semantics rather than naming no account.
-    const preferred = snapshot.sessionAccount?.ref ?? accountRefOf(snapshot.config)
+    const preferred = accountRefOf(snapshot.config)
     const ordered = this.source === 'free' ? accounts.map(account => account.apiKeyEnv)
       : snapshot.config.autoSwitch ? [...new Set([preferred, ...accounts.map(account => account.apiKeyEnv)])] : [preferred]
     // Keys the gateway rejected lately are skipped for a bounded window:
@@ -852,7 +845,8 @@ export class OpencodeGoAdapter extends LlmAdapter {
     // bounded by recently rejected references instead of growing with history.
     this.pruneRejectedKeys(now)
     const usable = ordered.filter(ref => {
-      return now >= (this.rejectedKeys.get(ref)?.get(gateway)?.until ?? 0)
+      const until = this.rejectedKeys.get(ref)?.get(gateway)
+      return until === undefined || now >= until
     })
     const candidates = this.accountCandidates(snapshot.config, ordered, usable, options.signal)
     let candidate = await candidates.next()
@@ -873,10 +867,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
           aborted: options.signal?.aborted === true, hasNext: snapshot.config.autoSwitch === true || this.source === 'free' })
         const rejectionTtlMs = failure ? gatewayKeyRejectionTtlMs(failure) : undefined
         if (!emitted && !options.signal?.aborted && !usage?.usage.totalTokens && rejectionTtlMs !== undefined
-          && credentialVersion === (this.credentialVersions.get(ref) ?? 0)) {
-          const rejectionReason = failure?.code === 'RATE_LIMIT' ? 'rate-limit' : failure?.code === 'QUOTA' ? 'quota' : 'credential'
-          this.rememberRejectedKey(ref, gateway, rejectionTtlMs, rejectionReason)
-        }
+          && credentialVersion === (this.credentialVersions.get(ref) ?? 0)) this.rememberRejectedKey(ref, gateway, rejectionTtlMs)
         if (!reason || !failure) return false
         if (snapshot.config.autoSwitch) {
           const next = await candidates.next()
@@ -895,23 +886,19 @@ export class OpencodeGoAdapter extends LlmAdapter {
       const announce = (): void => {
         if (emitted) return
         const serving = ref
-        const skippedMain = skippedRef === preferred ? this.rejectedKeys.get(preferred)?.get(gateway) : undefined
-        const replaced = skippedMain ? preferred : failedRef ?? skippedRef ?? preferred
+        const replaced = failedRef ?? skippedRef ?? preferred
         const notice: GoAccountSwitch | undefined = serving === preferred ? undefined : {
           // The notice names the account the journey left: the first one that
           // failed this request, else the first one skipped for a remembered
           // rejection.
           fromRef: replaced,
           toRef: serving,
-          reason: skippedMain?.reason ?? switchReason ?? this.rejectedKeys.get(replaced)?.get(gateway)?.reason ?? 'credential',
+          reason: switchReason ?? 'credential',
           at: Date.now(),
         }
-        // Account observers track session selection and drive UI notices; a throwing
+        // Account observers persist selection and drive UI notices; a throwing
         // observer must not turn an already-successful stream into a failure.
-        observe(() => this.options.onAccountSettled?.({
-          seq, generation: snapshot.generation, config: snapshot.config, ref: serving, notice,
-          ...(snapshot.sessionAccount ? { sessionId: snapshot.routeSessionId, sessionRevision: snapshot.sessionAccount.revision } : {}),
-        }))
+        observe(() => this.options.onAccountSettled?.({ seq, generation: snapshot.generation, config: snapshot.config, ref: serving, notice }))
         observe(() => this.options.onAccountSwitch?.(notice, snapshot.config, seq))
       }
       try {
@@ -979,16 +966,16 @@ export class OpencodeGoAdapter extends LlmAdapter {
   /** Drop expired rejections so the maps stay bounded by the recent window. */
   private pruneRejectedKeys(now: number): void {
     for (const [ref, gateways] of this.rejectedKeys) {
-      for (const [gateway, { until }] of gateways) if (now >= until) gateways.delete(gateway)
+      for (const [gateway, until] of gateways) if (now >= until) gateways.delete(gateway)
       if (gateways.size === 0) this.rejectedKeys.delete(ref)
     }
   }
 
-  private rememberRejectedKey(ref: string, gateway: string, ttlMs: number, reason: GoAccountSwitch['reason']): void {
+  private rememberRejectedKey(ref: string, gateway: string, ttlMs = REJECTED_KEY_TTL_MS): void {
     const now = Date.now()
     this.pruneRejectedKeys(now)
-    const rejected = this.rejectedKeys.get(ref) ?? new Map()
-    rejected.set(gateway, { until: now + ttlMs, reason })
+    const rejected = this.rejectedKeys.get(ref) ?? new Map<string, number>()
+    rejected.set(gateway, now + ttlMs)
     this.rejectedKeys.set(ref, rejected)
     // Defensive cap: only account references are attempted, so this can only
     // evict under artificial reference churn. Expired entries were pruned first,
