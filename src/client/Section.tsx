@@ -70,6 +70,7 @@ import {
   type UsagePillStyle,
   OPENCODE_GO_THEMES,
   RETRY_MODES,
+  RESPONSES_OVERRIDE_MODEL,
 } from '../contracts.ts'
 import {
   estimateModelQuota,
@@ -1126,10 +1127,17 @@ function BudgetPresets({ model, limit, disabled, t, locale, onChange }: {
 /** The tuning fields covered by the advanced parameter reset, in display order. */
 const ADVANCED_FIELDS = [
   'baseURL', 'freeBaseURL', 'proxyURL',
+  'protocolOverrides',
   'refreshMinutes', 'streamIdleTimeoutMs', 'requestPreparationTimeoutMs', 'requestTimeoutMs',
   'retryMode', 'retryMaxRetries', 'retryMaxDelayMs',
   'maxImages', 'maxRequestImageBytes', 'requestImagePixelBudget', 'requestImageMaxBytes',
 ] as const
+
+/**
+ * The experimental protocol select: `auto` follows the catalog, `responses`
+ * forces the one supported model onto the translated Responses API.
+ */
+const PROTOCOL_OVERRIDE_MODES = ['auto', 'responses'] as const
 
 /**
  * Mirror the Host schema bounds onto one numeric input. The parse side enforces the
@@ -1165,6 +1173,7 @@ const ADVANCED_FIELD_DEFAULTS: Record<typeof ADVANCED_FIELDS[number], string> = 
   baseURL: DEFAULT_BASE_URL,
   freeBaseURL: DEFAULT_FREE_BASE_URL,
   proxyURL: '',
+  protocolOverrides: 'auto',
   refreshMinutes: '60',
   streamIdleTimeoutMs: '300000',
   requestPreparationTimeoutMs: '60000',
@@ -1226,6 +1235,7 @@ function formatAdvancedDefault(
   const raw = ADVANCED_FIELD_DEFAULTS[field]
   if (!raw) return t('advancedDefaultEmpty')
   if (field === 'retryMode') return t('advancedDefaultValue', { value: t(`retryMode_${DEFAULT_RETRY_MODE}`) })
+  if (field === 'protocolOverrides') return t('advancedDefaultValue', { value: t('protocolOverrides_auto') })
   if (field === 'baseURL' || field === 'freeBaseURL') return t('advancedDefaultValue', { value: raw })
   const formatted = formatTokenCount(Number(raw), locale)
   const unit = formatAdvancedUnit(field, raw, t, locale)
@@ -1237,7 +1247,7 @@ function invalidDetailFor(
   t: SectionTranslate,
   locale?: string,
 ): string | undefined {
-  if (field === 'proxyURL' || field === 'retryMode') return undefined
+  if (field === 'proxyURL' || field === 'retryMode' || field === 'protocolOverrides') return undefined
   if (field === 'baseURL' || field === 'freeBaseURL') return t('invalidUrlDetail')
   const limit = NUMERIC_FIELD_LIMITS[field]
   if (!limit) return undefined
@@ -1797,6 +1807,18 @@ export function AdvancedSettings({ state, t, locale, disabled, saving, invalidLa
             {probeResult.free ? <ProbeRow label={t('probeFreeLabel')} result={probeResult.free} t={t} /> : null}
           </div> : null}
         </div> : null}
+        <div className={css.groupHead}>{t('groupProtocol')}</div>
+        <ValueField
+          id="opencode-go-protocol-override"
+          label={t('protocolOverridesLabel', { model: RESPONSES_OVERRIDE_MODEL })}
+          hint={t('protocolOverridesHint', { model: RESPONSES_OVERRIDE_MODEL })}
+          field={state.protocolOverrides}
+          options={PROTOCOL_OVERRIDE_MODES.map(value => ({ value, label: t(`protocolOverrides_${value}`) }))}
+          invalidLabel={invalidLabel}
+          {...metaFor('protocolOverrides', t('protocolOverridesLabel', { model: RESPONSES_OVERRIDE_MODEL }))}
+          disabled={disabled}
+          onEdit={(text) => { edit('protocolOverrides', text) }}
+        />
         <div className={css.groupHead}>{t('groupCacheTimeouts')}</div>
         <ValueField
           id="opencode-go-refresh-minutes"

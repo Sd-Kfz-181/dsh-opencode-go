@@ -102,6 +102,49 @@ export type OpencodeGoTheme = typeof OPENCODE_GO_THEMES[number]
 
 export const DEFAULT_OPENCODE_GO_THEME: OpencodeGoTheme = 'native'
 
+/**
+ * Experimental wire-protocol override, limited to one model.
+ *
+ * The gateway documents that every text model also answers on the other
+ * documented APIs ("Console translates"), so a model whose catalog row declares
+ * Chat Completions can still be sent as OpenAI Responses. `/models` cannot
+ * express that translated route, and it is new enough to stay an explicit
+ * opt-in rather than a default.
+ */
+export const RESPONSES_OVERRIDE_MODEL = 'deepseek-v4.1-flash' as const
+
+/** `null` or an absent entry follows the protocol the catalog declares. */
+export type GoProtocolOverrides = Partial<Record<typeof RESPONSES_OVERRIDE_MODEL, 'openai-responses' | null>>
+
+/**
+ * Resolve one model's configured protocol override.
+ * @param overrides - the stored override map, if any.
+ * @param modelID - the model being resolved.
+ * @returns the forced API, or undefined to keep the catalog protocol.
+ */
+export function protocolOverrideOf(overrides: GoProtocolOverrides | null | undefined, modelID: string): 'openai-responses' | undefined {
+  if (!overrides) return undefined
+  const value = (overrides as Readonly<Record<string, unknown>>)[modelID]
+  return value === 'openai-responses' ? value : undefined
+}
+
+/**
+ * Reject overrides outside the one supported experimental surface, so a typo or
+ * a model this route was never verified for cannot silently persist.
+ * @param overrides - the configured override map.
+ */
+export function assertProtocolOverrides(overrides: GoProtocolOverrides | null | undefined): void {
+  if (overrides === null || overrides === undefined) return
+  for (const [modelID, value] of Object.entries(overrides)) {
+    if (modelID !== RESPONSES_OVERRIDE_MODEL) {
+      throw new Error(`llm-opencode-go: protocolOverrides only supports "${RESPONSES_OVERRIDE_MODEL}" (got "${modelID}")`)
+    }
+    if (value !== null && value !== 'openai-responses') {
+      throw new Error(`llm-opencode-go: protocolOverrides.${modelID} must be "openai-responses" or null`)
+    }
+  }
+}
+
 /** OpenCode Go subscription tiers used to translate shared quota percentages into per-model limits. */
 export const GO_PLANS = ['go', 'go-plus', 'go-teams'] as const
 
@@ -371,6 +414,13 @@ export interface OpencodeGoConfig {
   goPlan: GoPlan
   /** Per-model picker switches; absent entries default to enabled unless deprecated. */
   modelVisibility?: Record<string, boolean>
+  /**
+   * Experimental opt-in routing: send the one supported model with the Responses
+   * API even though its catalog row declares Chat Completions. Omitted entries
+   * and `null` follow the catalog. Takes effect on the requests dispatched after
+   * the setting is saved, never mid-request.
+   */
+  protocolOverrides?: GoProtocolOverrides
   /** Legacy credential reference, kept in sync with the first/current account. */
   apiKeyEnv: string
   /** The first account is current; subsequent accounts are tried in order. */

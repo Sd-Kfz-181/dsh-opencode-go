@@ -180,6 +180,7 @@ Open **Advanced** to tune connection, timeout, and image parameters (click **Sav
 ![Advanced settings: connection and proxy, cache and timeouts, image handling, and reset](docs/assets/advanced-settings.png)
 
 - **Connection & Proxy**: Configure `baseURL`, `freeBaseURL`, and **HTTP / HTTPS / SOCKS5** proxies (`socks5://127.0.0.1:7890`), applied to conversations, usage polling, history analytics, and catalog discovery.
+- **Protocol (experimental)**: The **DeepSeek V4.1 Flash protocol** control switches between **Auto** and **OpenAI Responses**. The gateway documents that Console can translate any text model to the other APIs while `/models` only declares the native one; Responses sends that model to `/openai/v1/responses` for requests dispatched after saving.
 - **Cache & Timeouts**: Tune catalog refresh interval, `streamIdleTimeoutMs`, `requestPreparationTimeoutMs`, and `requestTimeoutMs`.
 - **Request Retry**: Configures the Go route's host-executed retry policy (defaults to `normal` mode with a **`30,000 ms`** max delay / `Retry-After` cap to absorb common gateway rate limits); adjust retry mode, max retries, and max delay live under **Advanced** without restarting (Free keeps its passive cooldown behavior).
 - **Image Handling**: Configure per-request `maxImages`, encoded payload limit, pixel budget, and target image bytes (up to 4 images prepared in parallel).

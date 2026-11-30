@@ -8,6 +8,7 @@ import {
   PROFILE_ENTRY_ID,
   SETTINGS_NAMESPACE,
   assertProxyURL,
+  RESPONSES_OVERRIDE_MODEL,
   type OpencodeGoConfig,
 } from '../src/contracts.ts'
 
@@ -145,5 +146,27 @@ describe('retry policy configuration', () => {
     ] as const) {
       expect(() => validateGoConfig(config({ retryPolicy: bad as never }))).toThrow()
     }
+  })
+})
+
+describe('experimental protocol override', () => {
+  it('defaults to an empty map that follows the catalog', () => {
+    expect(DEFAULT_CONFIG.protocolOverrides).toEqual({})
+    expect(() => validateGoConfig(config())).not.toThrow()
+  })
+
+  it('accepts the one supported model with either value', () => {
+    expect(() => validateGoConfig(config({ protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' } }))).not.toThrow()
+    expect(() => validateGoConfig(config({ protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: null } }))).not.toThrow()
+  })
+
+  it('refuses any other model, so a typo cannot persist silently', () => {
+    expect(() => validateGoConfig(config({ protocolOverrides: { 'other-model': 'openai-responses' } } as never)))
+      .toThrow(/only supports "deepseek-v4.1-flash"/)
+  })
+
+  it('refuses protocols outside the verified translated route', () => {
+    expect(() => validateGoConfig(config({ protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: 'openai-completions' } } as never)))
+      .toThrow(/must be "openai-responses" or null/)
   })
 })

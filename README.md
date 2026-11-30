@@ -180,6 +180,7 @@
 ![高级设置：连接与代理、缓存与超时、图片处理及恢复默认](docs/assets/advanced-settings.png)
 
 - **连接与代理**：独立配置 Go / Free 网关地址，并支持 **HTTP / HTTPS / SOCKS5** 代理（如 `socks5://127.0.0.1:7890`），保存后即时作用于对话、额度查询、历史统计与模型发现。
+- **协议（实验性）**：`DeepSeek V4.1 Flash 协议` 可选「自动 / OpenAI Responses」。官方文档说明每个文本模型也可由 Console 翻译到其它 API，但 `/models` 只声明原生协议；选择 Responses 后该模型改走 `/openai/v1/responses`，保存后对之后派发的请求生效。
 - **缓存与超时**：精细调整目录刷新间隔、流空闲超时（`streamIdleTimeoutMs`）、请求准备超时（`requestPreparationTimeoutMs`）与整轮请求总超时（`requestTimeoutMs`）。
 - **请求重试策略**：为 Go 路由提供可配置的重试策略（默认标准模式，最大退避 / `Retry-After` 上限 **`30,000 ms`** 以容纳网关常见限流等待）；支持在「高级设置」中热更新重试模式、最大重试次数与退避上限，Free 通道保持原有被动冷却逻辑。
 - **图片处理预算**：支持单次请求图片张数上限（`maxImages`）、累计载荷上限、像素预算与单张字节目标，图片并行准备最多四路。

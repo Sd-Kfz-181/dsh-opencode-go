@@ -241,6 +241,7 @@ export function apply(ctx: Context, raw?: OpencodeGoConfig | LiveConfig): void {
   // here: the reader's multiplier switch and the active plan the badge is stated
   // for belong to what open pickers must reread as well.
   const pickerVisibilityOf = (): string => JSON.stringify([current().modelVisibility ?? {}, current().modelLimits ?? {},
+    current().protocolOverrides ?? null,
     current().baseURL, current().freeBaseURL, current().proxyURL, current().showModelMultiplier !== false, resolveActiveGoPlan(current())])
   let pickerVisibility = pickerVisibilityOf()
   const retryPolicyOf = (): string => JSON.stringify(current().retryPolicy ?? null)

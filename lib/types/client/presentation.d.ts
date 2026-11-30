@@ -339,6 +339,7 @@ export declare const en: {
     usagePillBorderSummary: string;
     usagePillBorderHint: string;
     groupConnection: string;
+    groupProtocol: string;
     groupCacheTimeouts: string;
     groupRetryPolicy: string;
     groupImages: string;
@@ -357,6 +358,10 @@ export declare const en: {
     proxyURLInvalid: string;
     refreshMinutesLabel: string;
     refreshMinutesHint: string;
+    protocolOverridesLabel: string;
+    protocolOverridesHint: string;
+    protocolOverrides_auto: string;
+    protocolOverrides_responses: string;
     streamIdleTimeoutMsLabel: string;
     streamIdleTimeoutMsHint: string;
     requestPreparationTimeoutMsLabel: string;

@@ -56,6 +56,7 @@ export function pageStateOf(overrides: Partial<OpencodeGoSectionState> = {}): Op
     freeBaseURL: field('https://opencode.ai/inference/v1'),
     baseURL: field('https://opencode.ai/zen/go/v1'),
     proxyURL: field(''),
+    protocolOverrides: field('auto'),
     refreshMinutes: field('60'),
     streamIdleTimeoutMs: field('300000'),
     requestPreparationTimeoutMs: field('60000'),

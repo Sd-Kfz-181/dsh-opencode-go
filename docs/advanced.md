@@ -157,6 +157,7 @@ Bun 1.4.4 通过插件直接声明的 `@oven/bun-<platform>` npm 可选平台包
 | `proxyURL` | 网络代理；空字符串使用默认网络设置 |
 | `refreshMinutes` | 模型目录缓存时长，默认 60 分钟；设置页可随时手动刷新 |
 | `modelVisibility` | Go 用原模型 ID；Free 用 `dsh-opencode-free/<模型 ID>`，分别控制显示；未配置时非过时模型默认开启（`deprecated` 默认关闭） |
+| `protocolOverrides` | 实验性协议覆盖，仅支持 `deepseek-v4.1-flash`：`openai-responses` 强制该模型走翻译后的 Responses 路由，`null` 或不写则跟随模型目录。等价于 **高级设置 → 协议**，保存后对之后派发的请求生效 |
 | `modelLimits` | 按模型覆盖 `contextWindow`、`maxTokens`，或用 `thinkingBudgets` 添加思考预算选项；空值使用默认设置 |
 | `maxImages` | 单次请求历史中的图片数量上限，默认不设上限；超过时先卸载最旧图片 |
 | `streamIdleTimeoutMs` | 等待下一个流事件的最长时间，默认 300000 毫秒 |
@@ -176,6 +177,8 @@ Bun 1.4.4 通过插件直接声明的 `@oven/bun-<platform>` npm 可选平台包
 | Google（如 Gemini 4 Argon Contributor） | `/google/v1beta/models/{model}:streamGenerateContent` |
 
 读取旧官方地址 `https://opencode.ai/zen/go/v1` 时，插件会自动迁移，保存设置时也会写入新地址。无需为每个模型手动修改网关。自定义网关继续使用填写的 `baseURL` 作为请求前缀，由各协议 SDK 拼接资源路径；不会自动添加官方网关的协议分段。列表可访问不代表所有推理接口都可用。
+
+官方[文档](https://opencode.ai/docs/console/harnesses#base-urls)说明每个文本模型也可通过其它 API 访问，由 Console 翻译；但 `/models` 只声明原生协议。因此 **设置 → OpenCode Go → 高级设置 → 协议 → DeepSeek V4.1 Flash 协议** 提供实验性开关：选择「OpenAI Responses」后，该模型改走 `https://opencode.ai/inference/go/openai/v1/responses` 并由 Console 翻译，保存后对之后派发的请求生效；「自动」恢复按目录声明发送。该路由不在模型目录声明内，属实验性能力，不保证具备原生 Responses 模型的全部特性（如 stateful store 与提示缓存字段）。
 
 额度查询失败时，面板会保留 HTTP 状态码，并在上游提供可读原因时显示脱敏后的摘要。HTTP 403 会提示检查 API Key 和 Go 订阅权限；账号显示“已配置 key”仅代表本地保存了凭据。可同时核对 Key 所属账号或 workspace 的订阅状态，以及网关与代理配置。
 

@@ -36,6 +36,9 @@ import {
   assertProxyURL,
   accountsOf,
   accountRefOf,
+  RESPONSES_OVERRIDE_MODEL,
+  protocolOverrideOf,
+  type GoProtocolOverrides,
   type GoAccount,
   type GoModel,
   type GoModelCatalog,
@@ -57,7 +60,7 @@ export const IMMEDIATE_TEXT_FIELDS = ['usageDisplay', 'usagePillStyle', 'usagePi
 export type ImmediateTextField = typeof IMMEDIATE_TEXT_FIELDS[number]
 
 /** Fields the Advanced tab keeps behind Save/Discard. */
-export const STAGED_TEXT_FIELDS = ['baseURL', 'freeBaseURL', 'proxyURL', 'refreshMinutes',
+export const STAGED_TEXT_FIELDS = ['baseURL', 'freeBaseURL', 'proxyURL', 'protocolOverrides', 'refreshMinutes',
   'streamIdleTimeoutMs', 'requestPreparationTimeoutMs', 'requestTimeoutMs',
   'retryMode', 'retryMaxRetries', 'retryMaxDelayMs',
   'maxImages', 'maxRequestImageBytes', 'requestImagePixelBudget', 'requestImageMaxBytes'] as const
@@ -133,6 +136,10 @@ export const NUMERIC_FIELD_LIMITS: Partial<Record<TextField, NumericFieldLimit>>
 
 function formatField(field: TextField, value: unknown): string {
   if (field === 'usageDisplay') return typeof value === 'string' ? value : DEFAULT_USAGE_DISPLAY
+  if (field === 'protocolOverrides') {
+    return protocolOverrideOf(value as GoProtocolOverrides | null | undefined, RESPONSES_OVERRIDE_MODEL) === 'openai-responses'
+      ? 'responses' : 'auto'
+  }
   if (field === 'usagePillStyle') {
     return typeof value === 'string' && (USAGE_PILL_STYLES as readonly string[]).includes(value)
       ? value : DEFAULT_USAGE_PILL_STYLE
@@ -147,6 +154,10 @@ function formatField(field: TextField, value: unknown): string {
 
 function parseField(field: TextField, text: string, retryInitialDelayMs = DEFAULT_RETRY_INITIAL_DELAY_MS): FieldWrite | undefined {
   if (field === 'usageDisplay') return USAGE_DISPLAY_MODES.some(mode => mode === text) ? { kind: 'set', value: text as OpencodeGoConfig['usageDisplay'] } : undefined
+  if (field === 'protocolOverrides') {
+    if (text === 'auto') return { kind: 'clear' }
+    return text === 'responses' ? { kind: 'set', value: { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' } } : undefined
+  }
   if (field === 'usagePillStyle') return USAGE_PILL_STYLES.some(style => style === text) ? { kind: 'set', value: text as UsagePillStyle } : undefined
   if (field === 'usagePillBorder') return text === 'true' || text === 'false' ? { kind: 'set', value: text === 'true' } : undefined
   if (field === 'appearanceTheme') return OPENCODE_GO_THEMES.some(theme => theme === text) ? { kind: 'set', value: text as OpencodeGoTheme } : undefined
@@ -294,6 +305,8 @@ export interface OpencodeGoSectionState extends FormShell {
   baseURL: FieldState
   freeBaseURL: FieldState
   proxyURL: FieldState
+  /** Experimental wire-protocol select; `auto` follows the catalog row. */
+  protocolOverrides: FieldState
   refreshMinutes: FieldState
   streamIdleTimeoutMs: FieldState
   requestPreparationTimeoutMs: FieldState

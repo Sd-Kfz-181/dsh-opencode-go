@@ -44,6 +44,31 @@ export declare function resolveUsagePillAppearance(style: unknown, border: unkno
 export declare const OPENCODE_GO_THEMES: readonly ["native", "classic"];
 export type OpencodeGoTheme = typeof OPENCODE_GO_THEMES[number];
 export declare const DEFAULT_OPENCODE_GO_THEME: OpencodeGoTheme;
+/**
+ * Experimental wire-protocol override, limited to one model.
+ *
+ * The gateway documents that every text model also answers on the other
+ * documented APIs ("Console translates"), so a model whose catalog row declares
+ * Chat Completions can still be sent as OpenAI Responses. `/models` cannot
+ * express that translated route, and it is new enough to stay an explicit
+ * opt-in rather than a default.
+ */
+export declare const RESPONSES_OVERRIDE_MODEL: "deepseek-v4.1-flash";
+/** `null` or an absent entry follows the protocol the catalog declares. */
+export type GoProtocolOverrides = Partial<Record<typeof RESPONSES_OVERRIDE_MODEL, 'openai-responses' | null>>;
+/**
+ * Resolve one model's configured protocol override.
+ * @param overrides - the stored override map, if any.
+ * @param modelID - the model being resolved.
+ * @returns the forced API, or undefined to keep the catalog protocol.
+ */
+export declare function protocolOverrideOf(overrides: GoProtocolOverrides | null | undefined, modelID: string): 'openai-responses' | undefined;
+/**
+ * Reject overrides outside the one supported experimental surface, so a typo or
+ * a model this route was never verified for cannot silently persist.
+ * @param overrides - the configured override map.
+ */
+export declare function assertProtocolOverrides(overrides: GoProtocolOverrides | null | undefined): void;
 /** OpenCode Go subscription tiers used to translate shared quota percentages into per-model limits. */
 export declare const GO_PLANS: readonly ["go", "go-plus", "go-teams"];
 export type GoPlan = typeof GO_PLANS[number];
@@ -204,6 +229,13 @@ export interface OpencodeGoConfig {
     goPlan: GoPlan;
     /** Per-model picker switches; absent entries default to enabled unless deprecated. */
     modelVisibility?: Record<string, boolean>;
+    /**
+     * Experimental opt-in routing: send the one supported model with the Responses
+     * API even though its catalog row declares Chat Completions. Omitted entries
+     * and `null` follow the catalog. Takes effect on the requests dispatched after
+     * the setting is saved, never mid-request.
+     */
+    protocolOverrides?: GoProtocolOverrides;
     /** Legacy credential reference, kept in sync with the first/current account. */
     apiKeyEnv: string;
     /** The first account is current; subsequent accounts are tried in order. */

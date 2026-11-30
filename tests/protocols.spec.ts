@@ -8,6 +8,7 @@ import { GoogleGenAI } from '@google/genai'
 import { OpencodeGoAdapter } from '../src/adapter.ts'
 import { readModelDirectory, reasoningBudgetRange, reasoningChoices, reasoningIntent, reasoningRequest, discoverSettingsModels, modelBaseURL } from '../src/catalog.ts'
 import { PlainConfig } from '../src/config.ts'
+import { DEFAULT_BASE_URL, RESPONSES_OVERRIDE_MODEL } from '../src/contracts.ts'
 import { streamSimple } from '../src/google.ts'
 import type { Model } from '../src/sdk-types.ts'
 import { configOf, drain, requestOf } from './support/host.ts'
@@ -655,5 +656,43 @@ describe("Google transport and replay", () => {
     expect(resumed.find(chunk => chunk.type === 'finish')).toMatchObject({ reason: { kind: 'stop' } })
     const replayed = gateway.bodies[1]?.contents.find((message: { role: string }) => message.role === 'model')
     expect(replayed?.parts).toEqual(expected)
+  })
+})
+
+describe('experimental protocol override', () => {
+  const gateway = DEFAULT_BASE_URL
+  const declaredChat = () => modelEntry({
+    api: protocolEntry('chat-completions', { base_url: 'https://gateway.example/native-chat' }),
+  })
+
+  it('sends the supported model through the translated Responses route', () => {
+    const result = readModelDirectory(modelsDocument({
+      [RESPONSES_OVERRIDE_MODEL]: declaredChat(),
+      'other-model': modelEntry(),
+    }), gateway, 'go', { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' })
+    const model = result.models.get(RESPONSES_OVERRIDE_MODEL)!
+    expect(model.api).toBe('openai-responses')
+    // The native endpoint declaration must not leak into the translated route:
+    // the official gateway derives the OpenAI sibling from the protocol instead.
+    expect(model.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
+    expect(model.compat).toMatchObject({ sessionAffinityFormat: 'openai-nosession' })
+    // Only the named model changes protocol.
+    expect(result.models.get('other-model')?.api).toBe('openai-completions')
+  })
+
+  it('follows the catalog for a null entry and for an absent map', () => {
+    const body = modelsDocument({ [RESPONSES_OVERRIDE_MODEL]: modelEntry() })
+    expect(readModelDirectory(body, gateway, 'go', { [RESPONSES_OVERRIDE_MODEL]: null }).models.get(RESPONSES_OVERRIDE_MODEL)?.api)
+      .toBe('openai-completions')
+    expect(readModelDirectory(body, gateway, 'go').models.get(RESPONSES_OVERRIDE_MODEL)?.api)
+      .toBe('openai-completions')
+  })
+
+  it('keeps a model whose catalog protocol is unusable out of the directory even when overridden', () => {
+    const missingProtocol = modelEntry({ api: {} })
+    const result = readModelDirectory(modelsDocument({ [RESPONSES_OVERRIDE_MODEL]: missingProtocol }), gateway, 'go',
+      { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' })
+    expect(result.models.has(RESPONSES_OVERRIDE_MODEL)).toBe(false)
+    expect(result.errors.get(RESPONSES_OVERRIDE_MODEL)).toContain('protocol')
   })
 })

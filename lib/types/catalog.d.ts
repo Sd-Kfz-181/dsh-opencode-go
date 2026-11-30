@@ -1,6 +1,6 @@
 import { type LlmDiscoveredModel } from '@deepseek-ai/dsh-llm';
 import type { Api, Model, ModelThinkingLevel, ThinkingBudgets, ThinkingLevelMap, Provider } from './sdk-types.ts';
-import { type ThinkingBudgetRange, type GoModel, type OpencodeGoConfig, type ModelSource, type GoModelCatalog, type ConnectionProbeInput, type ConnectionProbeResult, type ProbeEndpointResult } from './contracts.ts';
+import { type ThinkingBudgetRange, type GoModel, type OpencodeGoConfig, type ModelSource, type GoProtocolOverrides, type GoModelCatalog, type ConnectionProbeInput, type ConnectionProbeResult, type ProbeEndpointResult } from './contracts.ts';
 import { type ProxyTransport } from './transport.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
@@ -68,7 +68,7 @@ export interface ModelDirectory {
 /** Official listings own their protocol endpoints; custom gateways keep their prefix. */
 export declare function modelBaseURL(api: Api, baseURL: string, declared?: unknown, source?: ModelSource): string;
 export declare function readLiveModelIds(body: unknown, onInvalidRows?: (warning: string) => void): readonly string[];
-export declare function readModelDirectory(body: unknown, baseURL: string, source?: ModelSource): ModelDirectory;
+export declare function readModelDirectory(body: unknown, baseURL: string, source?: ModelSource, protocolOverrides?: GoProtocolOverrides): ModelDirectory;
 export declare const MODEL_LISTING_MAX_BYTES: number;
 export interface CachedDirectory {
     readonly body: unknown;
@@ -102,6 +102,8 @@ export declare class OpencodeGoCatalog {
     private readonly fetcher?;
     private readonly onWarning?;
     readonly source: ModelSource;
+    /** Experimental protocol overrides captured with the rest of this catalog's configuration. */
+    private readonly protocolOverrides?;
     private served;
     private pending;
     private initialized;
@@ -115,7 +117,9 @@ export declare class OpencodeGoCatalog {
         url: string;
         error: unknown;
         kept: number;
-    }) => void, onOmitted?: (ids: readonly string[]) => void, onRefresh?: () => void, fetcher?: typeof globalThis.fetch | undefined, onWarning?: ((warning: string) => void) | undefined, source?: ModelSource);
+    }) => void, onOmitted?: (ids: readonly string[]) => void, onRefresh?: () => void, fetcher?: typeof globalThis.fetch | undefined, onWarning?: ((warning: string) => void) | undefined, source?: ModelSource, 
+    /** Experimental protocol overrides captured with the rest of this catalog's configuration. */
+    protocolOverrides?: GoProtocolOverrides | undefined);
     snapshot(force?: boolean, signal?: AbortSignal): Promise<CatalogSnapshot>;
     private empty;
     private build;

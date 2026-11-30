@@ -158,6 +158,7 @@ Keep the options you need and supply the corresponding keys through DSH credenti
 | `proxyURL` | Network proxy; an empty string uses the default network settings |
 | `refreshMinutes` | Model catalog cache lifetime; defaults to 60 minutes, with manual refresh available in Settings |
 | `modelVisibility` | Control model picker visibility by model ID (`dsh-opencode-free/<id>` for Free); omitted non-deprecated models default to `true` (`deprecated` defaults to `false`) |
+| `protocolOverrides` | Experimental protocol override, limited to `deepseek-v4.1-flash`: `openai-responses` sends that model through the translated Responses route, while `null` or an absent entry follows the catalog. Same as **Advanced settings → Protocol**, applied to requests dispatched after saving |
 | `modelLimits` | Per-model `contextWindow` and `maxTokens` overrides, plus additional `thinkingBudgets` options; null uses defaults |
 | `maxImages` | Maximum images in one request's history; unset by default, with oldest images offloaded when exceeded |
 | `streamIdleTimeoutMs` | Maximum wait for the next stream event; defaults to 300000 milliseconds |
@@ -177,6 +178,8 @@ The default official gateway lists models at `GET https://opencode.ai/inference/
 | Google, such as Gemini 4 Argon Contributor | `/google/v1beta/models/{model}:streamGenerateContent` |
 
 The legacy official base `https://opencode.ai/zen/go/v1` migrates automatically, and settings writes store the new address. There is no need to change the gateway for each model. Custom gateways keep the configured `baseURL` prefix and let each protocol SDK append its resource path; official protocol segments are not added automatically. A working listing does not verify every inference route.
+
+The [official documentation](https://opencode.ai/docs/console/harnesses#base-urls) states that every text model also answers on the other documented APIs, with Console translating; `/models` only declares the native protocol. **Settings → OpenCode Go → Advanced settings → Protocol → DeepSeek V4.1 Flash protocol** therefore offers an experimental switch: choosing “OpenAI Responses” sends that model to `https://opencode.ai/inference/go/openai/v1/responses` for Console to translate, applied to requests dispatched after saving; “Auto” restores the catalog protocol. That route is not part of the model listing and is experimental, so it is not guaranteed to provide every native-Responses feature (such as the stateful store or prompt-cache fields).
 
 Usage failures retain the HTTP status and show a redacted summary when the upstream provides a readable reason. HTTP 403 includes a reminder to check the API key and Go subscription permissions. “Key saved” only confirms local credential storage; check the subscription for the account or workspace that owns the key, along with the gateway and proxy settings.
 

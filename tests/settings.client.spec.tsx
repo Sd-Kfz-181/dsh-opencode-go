@@ -18,7 +18,7 @@ import {
   type TextField,
 } from '../src/client/controller.ts'
 import { en, zh, type OpencodeGoKey } from '../src/client/presentation.ts'
-import { DEFAULT_BASE_URL, DEFAULT_FREE_BASE_URL, MAX_THINKING_BUDGET_TOKENS, type AnalyticsQuery } from '../src/contracts.ts'
+import { DEFAULT_BASE_URL, DEFAULT_FREE_BASE_URL, MAX_THINKING_BUDGET_TOKENS, RESPONSES_OVERRIDE_MODEL, type AnalyticsQuery } from '../src/contracts.ts'
 import { createAnalyticsReport } from './support/analytics.ts'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -44,7 +44,7 @@ describe("settings page and typed capacity editing", () => {
     return { text, overridden: false, invalid: false, ...rest }
   }
 
-  type SectionField = 'baseURL' | 'freeBaseURL' | 'proxyURL' | 'refreshMinutes' | 'streamIdleTimeoutMs'
+  type SectionField = 'baseURL' | 'freeBaseURL' | 'proxyURL' | 'protocolOverrides' | 'refreshMinutes' | 'streamIdleTimeoutMs'
     | 'requestPreparationTimeoutMs' | 'requestTimeoutMs'
     | 'retryMode' | 'retryMaxRetries' | 'retryMaxDelayMs'
     | 'usageDisplay' | 'usagePillStyle' | 'usagePillBorder' | 'appearanceTheme' | 'goPlan' | 'showSidebarQuota' | 'showModelMultiplier' | 'freeEnabled'
@@ -95,6 +95,7 @@ describe("settings page and typed capacity editing", () => {
       freeBaseURL: field('https://opencode.ai/inference/v1'),
       baseURL: field('https://opencode.ai/zen/go/v1'),
       proxyURL: field(''),
+      protocolOverrides: field('auto'),
       refreshMinutes: field('60'),
       streamIdleTimeoutMs: field('300000'),
       requestPreparationTimeoutMs: field('60000'),
@@ -1523,6 +1524,25 @@ describe("advanced settings reset", () => {
     } finally { controller.dispose() }
   })
 
+  it('offers the experimental protocol select and stages its change for the one Save gesture', async () => {
+    const { host, controller } = await mount()
+    try {
+      // This mount's translator does not interpolate `{model}`, so the rendered
+      // label is the raw template; the segmented control is what the test drives.
+      const group = screen.getByRole('radiogroup', { name: en.protocolOverridesLabel })
+      const radios = within(group).getAllByRole('radio')
+      expect(radios.map(radio => radio.textContent)).toEqual([en.protocolOverrides_auto, en.protocolOverrides_responses])
+      expect(radios.find(radio => radio.getAttribute('aria-checked') === 'true')?.textContent).toBe(en.protocolOverrides_auto)
+      fireEvent.click(within(group).getByRole('radio', { name: en.protocolOverrides_responses }))
+      expect(screen.getByText<HTMLButtonElement>(en.save).disabled).toBe(false)
+      await act(async () => { screen.getByText(en.save).click() })
+      expect(host.mutate).toHaveBeenCalledWith(
+        [{ op: 'set', path: ['protocolOverrides'], value: { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' } }],
+        expect.any(Number),
+      )
+    } finally { controller.dispose() }
+  })
+
   it('shows human-readable unit conversions, per-field reset, specific invalid details and runs the connection probe', async () => {
     const t = translator()
     const probe = vi.fn().mockResolvedValue({
@@ -1790,6 +1810,7 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     ['baseURL', 'https://gateway.example/v1'],
     ['freeBaseURL', 'https://free.example/v1'],
     ['proxyURL', 'socks5://localhost:1080'],
+    ['protocolOverrides', 'responses'],
     ['refreshMinutes', '30'],
     ['streamIdleTimeoutMs', '2000'],
     ['requestPreparationTimeoutMs', '3000'],
@@ -1835,7 +1856,9 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     await controller.save()
     const directValues = {
       baseURL: 'https://gateway.example/v1', freeBaseURL: 'https://free.example/v1',
-      proxyURL: 'socks5://localhost:1080', refreshMinutes: 30, streamIdleTimeoutMs: 2000,
+      proxyURL: 'socks5://localhost:1080',
+      protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' },
+      refreshMinutes: 30, streamIdleTimeoutMs: 2000,
       requestPreparationTimeoutMs: 3000, requestTimeoutMs: 4000, maxImages: 5,
       maxRequestImageBytes: 1024, requestImagePixelBudget: 4096, requestImageMaxBytes: 512,
     }

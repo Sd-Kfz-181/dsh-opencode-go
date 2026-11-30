@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- 恢复实验性协议覆盖：新增 `protocolOverrides` 配置项与 **设置 → OpenCode Go → 高级设置 → 协议 → DeepSeek V4.1 Flash 协议**（自动 / OpenAI Responses）。官方文档说明每个文本模型也可由 Console 翻译到其它 API，但 `/models` 只声明原生协议；选择「OpenAI Responses」后该模型改走 `/openai/v1/responses`，由网关翻译，保存后对之后派发的请求生效，选择「自动」则恢复按目录声明发送。该路由不在目录声明内，属实验性能力，不保证具备原生 Responses 模型的全部特性（如 stateful store、提示缓存字段）。
+  - 覆盖仅允许 `deepseek-v4.1-flash` 一个模型与 `openai-responses` 一个协议，其他键值在 Host 校验层直接拒绝，避免拼写或未验证模型静默生效；
+  - 协议覆盖计入目录缓存键与选择器可见性签名：保存后重建目录并通知宿主选择器重读，无需重启。
+
 ## [0.5.2] - 2026-11-27
 
 ### Fixed

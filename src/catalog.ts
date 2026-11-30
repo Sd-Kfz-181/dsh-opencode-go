@@ -26,6 +26,8 @@ import {
   FREE_DISPLAY_NAME,
   FREE_PROVIDER_ID,
   type ModelSource,
+  type GoProtocolOverrides,
+  protocolOverrideOf,
   type GoCatalogSourceStatus,
   sortModels,
   type GoModelCatalog,
@@ -364,7 +366,7 @@ export function readLiveModelIds(body: unknown, onInvalidRows?: (warning: string
   return [...new Set(listingRows(body, onInvalidRows).filter(row => row.type === 'chat').map(row => row.id as string))]
 }
 
-export function readModelDirectory(body: unknown, baseURL: string, source: ModelSource = 'go'): ModelDirectory {
+export function readModelDirectory(body: unknown, baseURL: string, source: ModelSource = 'go', protocolOverrides?: GoProtocolOverrides): ModelDirectory {
   const models = new Map<string, Model<Api>>(), details = new Map<string, ModelDetails>(), errors = new Map<string, string>()
   let warning: string | undefined
   for (const data of listingRows(body, value => { warning = value })) {
@@ -385,7 +387,13 @@ export function readModelDirectory(body: unknown, baseURL: string, source: Model
       const declaration = record(data.api)
       const selected = Object.keys(declaration).find(key => Object.hasOwn(PROTOCOLS, key) && object(declaration[key])) as keyof typeof PROTOCOLS | undefined
       if (!selected) throw new Error('missing or unsupported model protocol')
-      const api = PROTOCOLS[selected], endpoint = record(declaration[selected])
+      const declaredApi = PROTOCOLS[selected], endpoint = record(declaration[selected])
+      // The gateway documents that every text model also answers on the other
+      // APIs, with Console translating; the catalog only names the native one.
+      // An explicit experimental override therefore replaces the declared
+      // protocol, and the endpoint declared for that native protocol must not
+      // leak into the translated route.
+      const api = protocolOverrideOf(protocolOverrides, id) ?? declaredApi
       const modelCapabilities = record(data.capabilities), endpointCapabilities = record(endpoint.capabilities)
       // Controls and request encoding must consume the same normalized capabilities.
       const capabilities = { ...modelCapabilities, ...endpointCapabilities,
@@ -398,7 +406,7 @@ export function readModelDirectory(body: unknown, baseURL: string, source: Model
       models.set(id, {
         id, source, name: typeof data.name === 'string' && data.name.length > 0 ? data.name : id,
         provider: source === 'go' ? SDK_PROVIDER_ID : 'opencode-free', api,
-        baseUrl: modelBaseURL(api, baseURL, endpoint.base_url, source), compat,
+        baseUrl: modelBaseURL(api, baseURL, api === declaredApi ? endpoint.base_url : undefined, source), compat,
         ...controls, input: input.filter((modality): modality is 'text' | 'image' => modality === 'text' || modality === 'image'),
         contextWindow: positiveInteger(record(data.limit).context, 'context limit'),
         maxTokens: positiveInteger(record(data.limit).output, 'output limit'),
@@ -513,6 +521,8 @@ export class OpencodeGoCatalog {
     private readonly fetcher?: typeof globalThis.fetch,
     private readonly onWarning?: (warning: string) => void,
     readonly source: ModelSource = 'go',
+    /** Experimental protocol overrides captured with the rest of this catalog's configuration. */
+    private readonly protocolOverrides?: GoProtocolOverrides,
   ) {
     this.baseURL = assertBaseURL(baseURL, source === 'go' ? 'baseURL' : 'freeBaseURL')
     this.url = `${this.baseURL}/models`
@@ -544,7 +554,7 @@ export class OpencodeGoCatalog {
     const cached = await readCatalogCache(this.cachePath, this.url)
     if (!cached) return
     try {
-      this.served = this.build(readModelDirectory(cached.body, this.baseURL, this.source), false, cached.savedAtMs)
+      this.served = this.build(readModelDirectory(cached.body, this.baseURL, this.source, this.protocolOverrides), false, cached.savedAtMs)
       this.startupCache = this.served
       this.cached = cached
     } catch { /* Corrupt or incompatible documents must not send validators. */ }
@@ -565,7 +575,7 @@ export class OpencodeGoCatalog {
       if (!notModified && !response.ok) throw new LlmError(`HTTP ${response.status}`, 'DISCOVERY_FAILED')
       const document = notModified ? this.cached!.body : body
       let directory: ModelDirectory
-      try { directory = readModelDirectory(document, this.baseURL, this.source) }
+      try { directory = readModelDirectory(document, this.baseURL, this.source, this.protocolOverrides) }
       catch (error) { throw new LlmError(`invalid model listing: ${error instanceof Error ? error.message : 'invalid data'}`, 'DISCOVERY_FAILED', { cause: error }) }
       this.cached = { body: document, savedAtMs: Date.now(),
         etag: catalogETag(response.headers.get('etag')) ?? (notModified ? this.cached?.etag : undefined) }
@@ -692,11 +702,14 @@ export class GoCatalogManager {
 
   forConfig(config: OpencodeGoConfig, source: ModelSource = 'go'): OpencodeGoCatalog {
     const baseURL = assertBaseURL(source === 'go' ? config.baseURL : config.freeBaseURL, source === 'go' ? 'baseURL' : 'freeBaseURL')
-    const key = JSON.stringify([baseURL, config.refreshMinutes, assertProxyURL(config.proxyURL)])
+    // The experimental protocol override changes which wire API each model is
+    // served with, so a changed map rebuilds the catalog instead of leaving the
+    // cached snapshot describing the previous protocol.
+    const key = JSON.stringify([baseURL, config.refreshMinutes, assertProxyURL(config.proxyURL), config.protocolOverrides ?? null])
     if (this.current.get(source)?.key !== key) {
       const catalog = new OpencodeGoCatalog(baseURL, config.refreshMinutes * 60_000, this.options.onFallback, this.options.onOmitted,
         () => { if (this.current.get(source)?.catalog === catalog) this.options.onRefresh?.() },
-        this.options.transport.forProxy(config.proxyURL), this.options.onWarning, source)
+        this.options.transport.forProxy(config.proxyURL), this.options.onWarning, source, config.protocolOverrides)
       this.current.set(source, { key, catalog })
     }
     return this.current.get(source)!.catalog

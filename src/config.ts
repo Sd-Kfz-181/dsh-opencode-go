@@ -32,6 +32,7 @@ import {
   PROFILE_ENTRY_ID,
   assertProxyURL,
   assertAccounts,
+  assertProtocolOverrides,
 } from './contracts.ts'
 import type { Context } from '@deepseek-ai/cordis'
 
@@ -67,6 +68,9 @@ const fields = {
   appearanceTheme: z.union(OPENCODE_GO_THEMES.map(theme => z.const(theme))).default(DEFAULT_OPENCODE_GO_THEME),
   goPlan: z.union(GO_PLANS.map(plan => z.const(plan))).default(DEFAULT_GO_PLAN),
   modelVisibility: z.dict(z.boolean().required()).default({}),
+  // One experimental override, keyed by the single model the translated route is
+  // verified for: `openai-responses` forces it, null or absence follows the catalog.
+  protocolOverrides: z.dict(z.union([z.const(null), z.const('openai-responses')]).required()).default({}),
   // A bare environment variable name: an empty string would otherwise pass the
   // schema, then never match any account (accountRefOf normalizes it away) and
   // silently deregister the route while the default credential still resolves.
@@ -218,6 +222,7 @@ export function validateGoConfig(value: OpencodeGoConfig): void {
   assertProxyURL(value.proxyURL)
   assertApiKeyEnv(value.apiKeyEnv)
   assertAccounts(value.accounts, value.apiKeyEnv)
+  assertProtocolOverrides(value.protocolOverrides)
   if (value.retryPolicy !== undefined) {
     resolveRetryPolicy(value.retryPolicy, 'llm-opencode-go.retryPolicy')
   }
