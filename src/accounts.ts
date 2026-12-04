@@ -126,7 +126,7 @@ export class GoAccountManager {
   private latestSeq = -1
   private notice: GoAccountSwitch | undefined
   private sessionRevision = 0
-  private readonly sessions = new Map<string, GoSessionAccount & { revision: number; seq: number }>()
+  private readonly sessions = new Map<string, { ref?: string; notice?: GoAccountSwitch; revision: number; seq: number }>()
 
   constructor(
     private readonly config: () => OpencodeGoConfig,
@@ -160,7 +160,7 @@ export class GoAccountManager {
     return { ...row, value: row.value as AccountSettings }
   }
 
-  private async write(connection: Connection, patch: Partial<AccountSettings>): Promise<SettingsWriteResult> {
+  private async write(connection: Connection, patch: Record<string, unknown>): Promise<SettingsWriteResult> {
     const row = this.read(connection)
     await connection.settings.mutate(row.ns, Object.entries(patch).map(([field, value]) => ({ op: 'set' as const, path: [field], value })), row.revision)
     this.settingsGeneration++
@@ -175,6 +175,23 @@ export class GoAccountManager {
       try { return await this.executeCommand(connection, command) }
       catch {
         this.logger.warn('llm-opencode-go: account command failed; reload settings and retry')
+        return 'unknown'
+      }
+    })
+  }
+
+  /**
+   * Write one or more profile fields on the same serialized lane as account
+   * commands. Used by native surfaces that manage settings the Web UI owns in
+   * its own form (model visibility, auto-switch, ...).
+   */
+  updateProfile(patch: Record<string, unknown>): Promise<SettingsWriteResult> {
+    const connection = this.connection
+    return this.enqueue(async () => {
+      if (!connection || this.connection !== connection) return 'rejected'
+      try { return await this.write(connection, patch) }
+      catch {
+        this.logger.warn('llm-opencode-go: profile update failed; reload settings and retry')
         return 'unknown'
       }
     })
@@ -309,7 +326,7 @@ export class GoAccountManager {
       this.notice = undefined
       const refs = new Set(accountsOf(config).map(account => account.apiKeyEnv))
       for (const [id, selection] of this.sessions) {
-        if (!refs.has(selection.ref)) this.sessions.delete(id)
+        if (selection.ref !== undefined && !refs.has(selection.ref)) this.sessions.delete(id)
         else if (selection.notice) delete selection.notice
       }
     }
@@ -322,13 +339,23 @@ export class GoAccountManager {
   sessionAccount(sessionId: string, config = this.config()): GoSessionAccount & { revision: number } {
     this.capture()
     const selected = this.sessions.get(sessionId)
-    const ref = selected && accountsOf(config).some(account => account.apiKeyEnv === selected.ref)
+    const ref = selected?.ref !== undefined && accountsOf(config).some(account => account.apiKeyEnv === selected.ref)
       ? selected.ref : accountRefOf(config)
     return {
       ref,
       revision: selected?.revision ?? 0,
       ...(selected?.ref === ref && selected.notice ? { notice: selected.notice } : {}),
     }
+  }
+
+  /** Give a pending dispatch a revision without pinning the default
+   * account before settlement or creating state from UI reads. */
+  captureSession(sessionId: string, config = this.config()): { ref: string; revision: number } {
+    const { ref, revision } = this.sessionAccount(sessionId, config)
+    if (revision !== 0) return { ref, revision }
+    const next = ++this.sessionRevision
+    this.sessions.set(sessionId, { revision: next, seq: -1 })
+    return { ref, revision: next }
   }
 
   selectSession(sessionId: string, ref: string): GoSessionAccount {
@@ -342,8 +369,8 @@ export class GoAccountManager {
   }
 
   removeSession(sessionId: string): void {
+    // Remove only this session's revision. A reused ID gets a new revision.
     this.sessions.delete(sessionId)
-    this.settingsGeneration++
   }
 
   settle(event: GoAccountSettlement): void {
@@ -357,13 +384,13 @@ export class GoAccountManager {
       return
     }
     const session = this.sessions.get(event.sessionId)
-    const revision = session?.revision ?? 0
-    if (event.sessionRevision !== revision || event.seq < (session?.seq ?? -1)) return
+    if (!session || event.sessionRevision !== session.revision || event.seq < session.seq) return
+    const { revision } = session
     const promote = event.notice && event.notice.reason !== 'rate-limit' && event.config.autoSwitch
-    const ref = promote ? event.ref : session?.ref ?? accountRefOf(event.config)
+    const ref = promote ? event.ref : session.ref ?? accountRefOf(event.config)
     this.sessions.set(event.sessionId, {
       ref,
-      revision: promote && ref !== session?.ref ? ++this.sessionRevision : revision,
+      revision: promote && ref !== session.ref ? ++this.sessionRevision : revision,
       seq: event.seq,
       ...(event.notice ? { notice: event.notice } : {}),
     })
@@ -431,7 +458,7 @@ export class GoUsageService extends TypertRemoteService {
       const lastSwitch = this.options.lastSwitch?.()
       if (lastSwitch && error instanceof RemoteError && error.code === 'opencode-go/usage-unavailable') {
         throw new RemoteError('opencode-go/usage-unavailable', error.message,
-          { ...error.details as { retryable: boolean; retainPrevious: boolean; source?: string }, lastSwitch }, { cause: error })
+          { ...(error as RemoteError<'opencode-go/usage-unavailable'>).details, lastSwitch }, { cause: error })
       }
       throw error
     }
@@ -461,13 +488,13 @@ export class GoUsageService extends TypertRemoteService {
       const missing = error instanceof Error && 'code' in error && error.code === 'MISSING_CREDENTIAL'
       throw new RemoteError('opencode-go/usage-unavailable', missing
         ? 'OpenCode Go API key is not configured' : 'Could not resolve the OpenCode Go API key', {
-        retryable: !missing, retainPrevious: false,
+        retryable: !missing, retainPrevious: false, ...(missing ? { missingCredential: true } : {}),
       }, { cause: error })
     }
     if (!key) {
       this.identities.delete(identityKey)
       throw new RemoteError('opencode-go/usage-unavailable', 'OpenCode Go API key is not configured', {
-        retryable: false, retainPrevious: false,
+        retryable: false, retainPrevious: false, missingCredential: true,
       })
     }
     let identity = this.identities.get(identityKey)

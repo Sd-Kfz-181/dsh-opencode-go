@@ -78,6 +78,12 @@ export declare class GoAccountManager {
     private read;
     private write;
     execute(raw: AccountCommand): Promise<SettingsWriteResult>;
+    /**
+     * Write one or more profile fields on the same serialized lane as account
+     * commands. Used by native surfaces that manage settings the Web UI owns in
+     * its own form (model visibility, auto-switch, ...).
+     */
+    updateProfile(patch: Record<string, unknown>): Promise<SettingsWriteResult>;
     private executeCommand;
     /**
      * The Host announces every revision of this profile entry, including edits
@@ -91,6 +97,12 @@ export declare class GoAccountManager {
     credentialChanged(): void;
     lastSwitch(): GoAccountSwitch | undefined;
     sessionAccount(sessionId: string, config?: OpencodeGoConfig): GoSessionAccount & {
+        revision: number;
+    };
+    /** Give a pending dispatch a revision without pinning the default
+     * account before settlement or creating state from UI reads. */
+    captureSession(sessionId: string, config?: OpencodeGoConfig): {
+        ref: string;
         revision: number;
     };
     selectSession(sessionId: string, ref: string): GoSessionAccount;
