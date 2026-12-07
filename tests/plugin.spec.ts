@@ -759,15 +759,18 @@ describe("Loader composition", () => {
 })
 
 describe('profile forms and live configuration', () => {
-  it('normalizes old profiles to badge appearance with sidebar quota disabled and validates saved choices', () => {
-    expect(DEFAULT_CONFIG).toMatchObject({ showSidebarQuota: false, showComposerQuota: true, usagePillStyle: 'badge', usagePillBorder: true })
-    expect(normalizeConfig()).toMatchObject({ showSidebarQuota: false, showComposerQuota: true, usagePillStyle: 'badge', usagePillBorder: true })
+  it('defaults sidebar quota on and preserves an explicit false', () => {
+    expect(DEFAULT_CONFIG).toMatchObject({ showSidebarQuota: true, showComposerQuota: true, sidebarEntry: false, usagePillStyle: 'badge', usagePillBorder: true })
+    // An old profile omits the field: the new default shows the board.
+    expect(normalizeConfig()).toMatchObject({ showSidebarQuota: true, showComposerQuota: true, usagePillStyle: 'badge', usagePillBorder: true })
+    // A reader who explicitly turned it off stays off.
+    expect(normalizeConfig({ showSidebarQuota: false })).toMatchObject({ showSidebarQuota: false })
     expect(normalizeConfig({ showComposerQuota: false })).toMatchObject({ showComposerQuota: false })
     expect(normalizeConfig({ showSidebarQuota: true, usagePillStyle: 'concentric', usagePillBorder: false }))
       .toMatchObject({ showSidebarQuota: true, usagePillStyle: 'concentric', usagePillBorder: false })
     expect(normalizeConfig({ showSidebarQuota: true, usagePillStyle: 'plain' as never }))
       .toMatchObject({ showSidebarQuota: true, usagePillStyle: 'badge', usagePillBorder: false })
-    expect(DEFAULT_CONFIG).toMatchObject({ showSidebarQuota: false, usagePillStyle: 'badge', usagePillBorder: true })
+    expect(DEFAULT_CONFIG).toMatchObject({ showSidebarQuota: true, usagePillStyle: 'badge', usagePillBorder: true })
     expect(() => normalizeConfig({ usagePillStyle: 'neon' as never })).toThrow()
     expect(() => normalizeConfig({ usagePillBorder: 'false' as never })).toThrow()
     expect(() => normalizeConfig({ showSidebarQuota: 'true' as never })).toThrow()
@@ -864,7 +867,7 @@ describe('profile forms and live configuration', () => {
   it('persists quota placement and appearance through the live profile without remounting the provider', async () => {
     const gateway = await mockGateway({ status: 200, body: listingBody(['deepseek-v4.1-flash']) })
     const { ctx, entry, fiber, view } = await profile(gateway.url)
-    expect(view().value).toMatchObject({ showSidebarQuota: false, usagePillStyle: 'badge', usagePillBorder: true })
+    expect(view().value).toMatchObject({ showSidebarQuota: true, usagePillStyle: 'badge', usagePillBorder: true })
     await ctx.settings.update('opencode-go', { showSidebarQuota: true, usagePillStyle: 'concentric', usagePillBorder: false }, view().revision)
     expect(view().value).toMatchObject({ showSidebarQuota: true, usagePillStyle: 'concentric', usagePillBorder: false })
     expect(entry.options.config).toMatchObject({ showSidebarQuota: true, usagePillStyle: 'concentric', usagePillBorder: false })
@@ -1170,5 +1173,67 @@ describe("independent provider identity and durable continuation", () => {
     // Unloaded: the window that closes at 04:00 UTC never reaches the pickers.
     await vi.advanceTimersByTimeAsync(3 * 60 * 60_000)
     expect(stale).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Models settings provider entry', () => {
+  afterEach(async () => {
+    vi.unstubAllEnvs()
+    await closeMockGateways()
+  })
+
+  it('declares the route on the official configurable-provider directory', async () => {
+    vi.stubEnv('OPENCODE_API_KEY', 'test-key')
+    const gateway = await mockGateway({ status: 200, body: listingBody(['model-a']) })
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    try {
+      apply(ctx, configOf(gateway.url))
+      // The Models page lists this directory; the client card keys off
+      // `settingsNs` and renders the jump into the plugin settings page.
+      expect(ctx.llm.listConfigurableProviders()).toContainEqual(expect.objectContaining({
+        provider: 'dsh-opencode-go',
+        displayName: 'DSH OpenCode Go',
+        settingsNs: 'opencode-go',
+        settingsPath: [],
+        declared: false,
+        defaultBaseURL: 'https://opencode.ai/inference/go/v1',
+      }))
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('withdraws the directory entry from the same runtime when the plugin unloads', async () => {
+    vi.stubEnv('OPENCODE_API_KEY', 'test-key')
+    const gateway = await mockGateway({ status: 200, body: listingBody(['model-a']) })
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const llm = ctx.llm
+    try {
+      apply(ctx, configOf(gateway.url))
+      expect(llm.listConfigurableProviders().some(entry => entry.provider === 'dsh-opencode-go')).toBe(true)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+    // The context drops the service, but the same runtime withdraws its own entry.
+    expect(llm.listConfigurableProviders().some(entry => entry.provider === 'dsh-opencode-go')).toBe(false)
+  })
+
+  it('keeps the first directory entry when the plugin is applied twice on the same context', async () => {
+    vi.stubEnv('OPENCODE_API_KEY', 'test-key')
+    const gateway = await mockGateway({ status: 200, body: listingBody(['model-a']) })
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const errors: string[] = []
+    try {
+      apply(ctx, configOf(gateway.url))
+      ctx.logger.error = ((message: string) => { errors.push(message) }) as typeof ctx.logger.error
+      apply(ctx, configOf(gateway.url))
+      expect(errors.some(message => message.includes('not declaring the Models provider entry') && message.includes('already declared'))).toBe(true)
+      expect(ctx.llm.listConfigurableProviders().filter(entry => entry.provider === 'dsh-opencode-go')).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
