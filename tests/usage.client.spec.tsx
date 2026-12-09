@@ -63,7 +63,8 @@ describe("conversation usage", () => {
 
   const pickQuotaAccount = (name: string) => {
     flushSync(() => { fireEvent.click(within(sidebarQuota()).getByRole('button', { name: new RegExp(en.sidebarChooseAccount) })) })
-    fireEvent.click(within(sidebarQuota()).getByRole('button', { name: new RegExp('^' + name) }))
+    const menu = screen.getByRole('group', { name: en.sidebarChooseAccount })
+    fireEvent.click(within(menu).getByRole('button', { name: new RegExp('^' + name) }))
   }
 
   const percentageLabel = (value: GoUsage) => `${en.usageRollingShort} ${value.rolling.percent}% · ${en.usageWeekShort} ${value.weekly.percent}%`
@@ -805,6 +806,10 @@ describe("conversation usage", () => {
     // Clicking/dragging/double-clicking inside the open picker menu must not drag or collapse the floating card.
     fireEvent.click(within(floatingCard).getByRole('button', { name: new RegExp(en.sidebarChooseAccount) }))
     const menu = within(floatingCard).getByRole('group', { name: en.sidebarChooseAccount })
+    // Floating cards keep the anchor-relative menu: their transformed frame is
+    // the containing block, and the overlay is already outside the sidebar clip.
+    expect(menu.dataset.fixed).toBeUndefined()
+    expect(menu.style.transform).not.toBe('')
     const before = placement.getSnapshot()
     fireEvent.pointerDown(menu, { pointerId: 41, button: 0, clientX: 120, clientY: 120 })
     fireEvent.pointerMove(menu, { pointerId: 41, clientX: 200, clientY: 180 })
@@ -861,6 +866,89 @@ describe("conversation usage", () => {
     expect(host.set).not.toHaveBeenCalled()
     expect(host.mutate).not.toHaveBeenCalled()
     expect(host.unset).not.toHaveBeenCalled()
+  })
+
+  it('opens the console page from the sidebar card even while viewing a backup account', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' })
+    const openUsagePage = vi.fn(() => true)
+    const readAnalytics = vi.fn(async (query: AnalyticsQuery) => createAnalyticsReport(query))
+    await act(async () => { render(<SidebarQuota wide settings={host.form} readUsage={vi.fn().mockResolvedValue(usage)}
+      readAccountUsage={vi.fn(async (ref: string) => ({ ...usage, source: ref }))}
+      readAnalytics={readAnalytics} openUsagePage={openUsagePage} t={t} getLocale={() => 'en'} />) })
+    await act(async () => { pickQuotaAccount('Backup') })
+    await act(async () => { fireEvent.click(within(sidebarQuota()).getByRole('button', { name: en.sidebarAnalytics })) })
+    // The page is preferred regardless of which account the card is previewing;
+    // the dialog is only the fallback when the page reports it cannot open.
+    expect(openUsagePage).toHaveBeenCalledExactlyOnceWith('ACCOUNT_B')
+    expect(screen.queryByRole('dialog', { name: en.analyticsTitle })).toBeNull()
+    expect(readAnalytics).not.toHaveBeenCalled()
+  })
+
+  it('clamps the docked account menu to both viewport axes as the window shrinks', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: twoAccounts })
+    await act(async () => { render(<SidebarQuota wide settings={host.form} readUsage={vi.fn().mockResolvedValue(usage)}
+      readAccountUsage={vi.fn(async (ref: string) => ({ ...usage, source: ref }))}
+      selectAccount={vi.fn(async () => true)} t={t} />) })
+    const chip = () => within(sidebarQuota()).getByRole<HTMLButtonElement>('button', { name: new RegExp(en.sidebarChooseAccount) })
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus')
+    const boundingRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains(css.sidebarPicker)) return rectOf(100, 130, 60, 22)
+      if (this.classList.contains(css.sidebarPickerMenu)) return rectOf(0, 0, 245, 160)
+      return boundingRect.call(this)
+    })
+    try {
+      vi.stubGlobal('innerWidth', 360)
+      vi.stubGlobal('innerHeight', 340)
+      flushSync(() => { fireEvent.click(chip()) })
+      const menu = screen.getByRole('group', { name: en.sidebarChooseAccount })
+      // The docked menu is portalled to the viewport, so the host sidebar's
+      // overflow:hidden column can neither clip it nor scroll to reveal its
+      // focused search field.
+      expect(menu.dataset.fixed).toBe('')
+      expect(sidebarQuota().contains(menu)).toBe(false)
+      expect(menu.style.getPropertyValue('--go-font')).not.toBe('')
+      expect(menu.style.left).toBe('100px')
+      expect(menu.style.top).toBe('157px')
+      expect(menu.style.transform).toBe('')
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+
+      vi.stubGlobal('innerWidth', 300)
+      vi.stubGlobal('innerHeight', 185)
+      fireEvent(window, new Event('resize'))
+      expect(menu.style.left).toBe('43px')
+      expect(menu.style.top).toBe('12px')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps the portalled docked account menu open for inside clicks and closes on outside or Escape', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' })
+    await act(async () => { render(<SidebarQuota wide settings={host.form} readUsage={vi.fn().mockResolvedValue(usage)}
+      readAccountUsage={vi.fn(async (ref: string) => ({ ...usage, source: ref }))}
+      selectAccount={vi.fn(async () => true)} t={t} />) })
+    const trigger = () => within(sidebarQuota()).getByRole<HTMLButtonElement>('button', { name: new RegExp(en.sidebarChooseAccount) })
+    const menu = () => screen.queryByRole('group', { name: en.sidebarChooseAccount })
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus')
+
+    fireEvent.click(trigger())
+    expect(menu()).not.toBeNull()
+    expect(sidebarQuota().contains(menu())).toBe(false)
+
+    // A pointer inside the portalled menu must not count as an outside click.
+    fireEvent.pointerDown(menu()!)
+    expect(menu()).not.toBeNull()
+
+    // Escape must still close through the portal and restore focus without scrolling.
+    fireEvent.keyDown(menu()!, { key: 'Escape' })
+    expect(menu()).toBeNull()
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+
+    fireEvent.click(trigger())
+    expect(menu()).not.toBeNull()
+    fireEvent.pointerDown(document.body)
+    expect(menu()).toBeNull()
   })
 
   it('offers a keyboard-focusable native history button when the sidebar is collapsed', async () => {
@@ -1051,7 +1139,8 @@ describe("conversation usage", () => {
     expect(within(sidebarQuota()).getByText('Primary')).toBeTruthy()
     const picker = within(sidebarQuota()).getByRole('button', { name: new RegExp(en.sidebarChooseAccount) })
     fireEvent.click(picker)
-    const input = within(sidebarQuota()).getByRole('searchbox', { name: en.sidebarSearchAccounts })
+    const menu = screen.getByRole('group', { name: en.sidebarChooseAccount })
+    const input = within(menu).getByRole('searchbox', { name: en.sidebarSearchAccounts })
     expect(document.activeElement).toBe(input)
     fireEvent.change(input, { target: { value: 'trav' } })
     await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }) })
@@ -1644,8 +1733,9 @@ describe("conversation usage", () => {
     expect(selectAccount).toHaveBeenCalledWith('ACCOUNT_B')
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(within(openPanel()).getAllByRole('progressbar')).toHaveLength(3)
-    // The activated option is gone; focus must land back on the trigger.
-    expect(document.activeElement).toBe(trigger())
+    // The panel stays open, so focus stays inside it instead of jumping back out
+    // to the trigger.
+    expect(openPanel().contains(document.activeElement)).toBe(true)
   })
 
   it('keeps the list open with the failure notice when the host refuses the switch', async () => {
@@ -1658,7 +1748,7 @@ describe("conversation usage", () => {
     await act(async () => { fireEvent.click(options[1]!) })
     expect(screen.getByRole('alert').textContent).toBe(en.accountSwitchFailed)
     expect(screen.getByRole('listbox', { name: en.accountSwitchTitle })).toBeTruthy()
-    expect(document.activeElement).toBe(trigger())
+    expect(openPanel().contains(document.activeElement)).toBe(true)
   })
 
   it('walks the account list with the arrow keys, Home and End, and restores the trigger on Escape', async () => {
@@ -1684,11 +1774,11 @@ describe("conversation usage", () => {
     fireEvent.keyDown(list, { key: 'ArrowUp' })
     expect(document.activeElement).toBe(options[options.length - 1])
     fireEvent.keyDown(list, { key: 'Escape' })
-    // Escape steps back to the reading; the panel itself stays open but focus returns
-    // to the trigger instead of falling to the document body.
+    // Escape steps back to the reading; the panel itself stays open and keeps
+    // focus instead of dropping it back to the trigger.
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(openPanel()).toBeTruthy()
-    expect(document.activeElement).toBe(trigger())
+    expect(openPanel().contains(document.activeElement)).toBe(true)
     expect(within(openPanel()).getAllByRole('progressbar')).toHaveLength(3)
   })
 
@@ -1752,7 +1842,7 @@ describe("conversation usage", () => {
     fireEvent.click(within(openPanel()).getByRole('button', { name: en.accountSwitchBack }))
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(within(openPanel()).getAllByRole('progressbar')).toHaveLength(3)
-    expect(document.activeElement).toBe(trigger())
+    expect(openPanel().contains(document.activeElement)).toBe(true)
   })
 
   it('opens the shared analytics dialog from the expanded panel', async () => {

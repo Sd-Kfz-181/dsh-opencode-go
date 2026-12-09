@@ -2,6 +2,7 @@
 import css from './UsagePill.module.css'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { RefObject } from 'react'
+import { createPortal } from 'react-dom'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import {
   accountsOf,
@@ -14,7 +15,7 @@ import {
   type OpencodeGoTheme,
 } from '../contracts.ts'
 import { AnalyticsDialog } from './AnalyticsDialog.tsx'
-import { formatDateTime, themeStyle, useGoThemeTokens } from './presentation.ts'
+import { formatDateTime, themeStyle, useGoThemeTokens, type GoThemeTokens } from './presentation.ts'
 import {
   fitsFloatingChrome,
   isSidebarQuotaFloating,
@@ -41,6 +42,7 @@ import {
   useQuotaPolling,
   useSettingsSnapshot,
   windowTone,
+  worstTone,
   type QuotaSurfaceSharedProps,
   type SidebarCredentialReader,
 } from './usage-shared.tsx'
@@ -233,42 +235,81 @@ function SidebarSetup({
   </span>
 }
 
-function SidebarAccountPicker({ accounts, activeRef, callingRef, accountName, t, onSelect, onReturnToMain }: {
+function SidebarAccountPicker({ accounts, activeRef, callingRef, accountName, t, fixed, tokens, onSelect, onReturnToMain }: {
   accounts: readonly GoAccount[]
   activeRef: string
   callingRef: string
   accountName: string
   t: QuotaSurfaceSharedProps['t']
+  /** Portal a docked menu to the viewport so the host's clipped sidebar cannot scroll it into view. */
+  fixed: boolean
+  tokens: GoThemeTokens
   onSelect: (account: GoAccount) => void
   onReturnToMain?: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const [openUp, setOpenUp] = useState(true)
   const [query, setQuery] = useState('')
   const trigger = useRef<HTMLButtonElement>(null)
   const picker = useRef<HTMLSpanElement>(null)
+  const menu = useRef<HTMLSpanElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const id = useId()
   const close = (restore: boolean) => {
     setOpen(false)
-    if (restore) trigger.current?.focus()
+    if (restore) trigger.current?.focus({ preventScroll: true })
   }
   const toggle = (): void => {
-    if (!open && typeof window !== 'undefined') {
-      const rect = trigger.current?.getBoundingClientRect()
-      if (rect !== undefined) {
-        const below = window.innerHeight - rect.bottom
-        setOpenUp(rect.top >= Math.min(216, window.innerHeight * 0.35) || below < rect.top)
-      }
-    }
     setQuery('')
     setOpen(!open)
   }
+  useLayoutEffect(() => {
+    const anchor = picker.current
+    const popup = menu.current
+    if (!open || !anchor || !popup) return
+    const position = () => {
+      const { width, height } = popup.getBoundingClientRect()
+      const bounds = anchor.getBoundingClientRect()
+      const viewport = sidebarQuotaViewport()
+      const margin = SIDEBAR_QUOTA_VIEWPORT_MARGIN
+      const gap = 5
+      const above = bounds.top - gap - margin
+      const below = viewport.height - margin - bounds.bottom - gap
+      const rightAligned = bounds.right - width
+      const left = Math.max(margin, Math.min(viewport.width - margin - width,
+        rightAligned >= margin ? rightAligned : bounds.left))
+      const preferredTop = height <= above || below < above ? bounds.top - gap - height : bounds.bottom + gap
+      const top = Math.max(margin, Math.min(viewport.height - margin - height, preferredTop))
+      if (fixed) {
+        popup.style.left = `${left}px`
+        popup.style.top = `${top}px`
+        popup.style.transform = ''
+      } else {
+        popup.style.left = ''
+        popup.style.top = ''
+        popup.style.transform = `translate(${left - bounds.left}px, ${top - bounds.top}px)`
+      }
+    }
+    position()
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(position) : undefined
+    observer?.observe(anchor)
+    observer?.observe(popup)
+    window.addEventListener('resize', position)
+    const onScroll = (event: Event) => {
+      if (fixed || !(event.target instanceof Node && popup.contains(event.target))) position()
+    }
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', position)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [open, fixed])
   useEffect(() => {
     if (!open) return
-    search.current?.focus()
+    search.current?.focus({ preventScroll: fixed })
     const outside = (event: Event) => {
-      if (!picker.current?.contains(event.target as Node)) setOpen(false)
+      const target = event.target as Node
+      if (!picker.current?.contains(target) && !menu.current?.contains(target)) setOpen(false)
     }
     document.addEventListener('pointerdown', outside)
     document.addEventListener('focusin', outside)
@@ -282,6 +323,21 @@ function SidebarAccountPicker({ accounts, activeRef, callingRef, accountName, t,
     account, index, name: account.name || t('accountDefault'),
   })).filter(({ name }) => name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
   const following = activeRef === callingRef
+  const menuContent = open ? <span role="group" className={css.sidebarPickerMenu} id={id} ref={menu}
+    data-fixed={fixed ? '' : undefined} aria-label={t('sidebarChooseAccount')} style={themeStyle(tokens)}>
+    <input ref={search} type="search" aria-label={t('sidebarSearchAccounts')} placeholder={t('sidebarSearchAccounts')}
+      value={query} onChange={event => { setQuery(event.target.value) }} />
+    <span className={css.sidebarPickerOptions}>
+      {options.map(({ account, index, name }) => <button key={account.id} type="button"
+        aria-pressed={account.apiKeyEnv === activeRef} onClick={() => { onSelect(account); close(true) }}>
+        <span className={css.sidebarPickerRank} aria-hidden="true">#{index + 1}</span>
+        <span className={css.sidebarBadgeText} title={name}>{name}</span>
+        {account.apiKeyEnv === callingRef ? <span className={css.sidebarPickerMain}>{t('accountSessionMain')}</span> : <span />}
+        {account.apiKeyEnv === activeRef ? <Tick /> : <span />}
+      </button>)}
+      {!options.length ? <span className={css.sidebarNoAccounts}>{t('sidebarNoMatchingAccounts')}</span> : null}
+    </span>
+  </span> : null
   return <span className={css.sidebarPicker} ref={picker} data-no-drag="" onKeyDown={event => {
     if (!open) return
     if (event.key === 'Escape') {
@@ -290,7 +346,7 @@ function SidebarAccountPicker({ accounts, activeRef, callingRef, accountName, t,
       close(true)
       return
     }
-    const buttons = Array.from(picker.current?.querySelectorAll<HTMLButtonElement>('[aria-pressed]') ?? [])
+    const buttons = Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('[aria-pressed]') ?? [])
     if (event.key === 'Enter' && event.target === search.current && buttons[0]) {
       event.preventDefault()
       buttons[0].click()
@@ -311,25 +367,13 @@ function SidebarAccountPicker({ accounts, activeRef, callingRef, accountName, t,
       </button>
       {!following && onReturnToMain ? <button type="button" className={css.sidebarReturn}
         aria-label={t('sidebarReturnToMain')} title={t('sidebarReturnToMain')}
-        onClick={() => { setOpen(false); onReturnToMain(); trigger.current?.focus() }}>
+        onClick={() => { setOpen(false); onReturnToMain(); trigger.current?.focus({ preventScroll: true }) }}>
         <ReturnIcon />
       </button> : null}
     </span>
-    {open ? <span role="group" className={css.sidebarPickerMenu} id={id} aria-label={t('sidebarChooseAccount')}
-      data-drop={openUp ? 'above' : 'below'}>
-      <input ref={search} type="search" aria-label={t('sidebarSearchAccounts')} placeholder={t('sidebarSearchAccounts')}
-        value={query} onChange={event => { setQuery(event.target.value) }} />
-      <span className={css.sidebarPickerOptions}>
-        {options.map(({ account, index, name }) => <button key={account.id} type="button"
-          aria-pressed={account.apiKeyEnv === activeRef} onClick={() => { onSelect(account); close(true) }}>
-          <span className={css.sidebarPickerRank} aria-hidden="true">#{index + 1}</span>
-          <span className={css.sidebarBadgeText} title={name}>{name}</span>
-          {account.apiKeyEnv === callingRef ? <span className={css.sidebarPickerMain}>{t('accountSessionMain')}</span> : <span />}
-          {account.apiKeyEnv === activeRef ? <Tick /> : <span />}
-        </button>)}
-        {!options.length ? <span className={css.sidebarNoAccounts}>{t('sidebarNoMatchingAccounts')}</span> : null}
-      </span>
-    </span> : null}
+    {fixed && menuContent !== null && typeof document !== 'undefined'
+      ? createPortal(menuContent, document.body)
+      : menuContent}
   </span>
 }
 
@@ -365,13 +409,14 @@ function SidebarQuotaCard({
 
   if (variant === 'sidebar' && placementChrome?.floating && placementChrome.collapsed) {
     const monthlyTone = usage ? windowTone(usage.monthly) : 'normal'
-    const warning = Boolean(failure || stale || monthlyTone !== 'normal')
+    const tone = worstTone(usage?.rolling, usage?.weekly, usage?.monthly)
+    const warning = Boolean(failure || stale || tone !== 'normal')
     return <span className={[css.root, css.sidebarRoot].join(' ')} data-wide="true" ref={rootRef} style={themeStyle(tokens)}>
       <div className={css.sidebarCompactPill} role="group"
         aria-label={`${t('usageTitle')}: ${label}`}
         data-stale={failure || stale ? '' : undefined}
         {...dragSurfaceProps(placementChrome, t)}>
-        <span className={css.pillStatus} data-warning={warning ? '' : undefined} aria-hidden="true" />
+        <span className={css.pillStatus} data-warning={warning ? '' : undefined} data-level={failure || tone === 'limited' ? 'limited' : undefined} aria-hidden="true" />
         {usage ? <span className={css.sidebarCompactReading}>
           <span className={css.unit}>{t('usageRollingShort')} </span>
           <span className={css.valTone} data-level={windowTone(usage.rolling)}>{usage.rolling.percent}%</span>
@@ -412,7 +457,8 @@ function SidebarQuotaCard({
           <SidebarPlacementTitle />
           <span className={css.sidebarHeadRight}>
             {onViewAccount ? <SidebarAccountPicker accounts={accounts} activeRef={activeRef} callingRef={callingRef}
-              accountName={accountName} onSelect={onViewAccount} onReturnToMain={() => onViewAccount()} t={t} />
+              accountName={accountName} fixed={placementChrome?.floating !== true} tokens={tokens}
+              onSelect={onViewAccount} onReturnToMain={() => onViewAccount()} t={t} />
               : <span className={css.sidebarBadge} title={accountName}>{accounts.length ? accountName : 'Go'}</span>}
             <button type="button" className={css.sidebarRefresh} disabled={refreshing}
               aria-label={t(refreshing ? 'usageRefreshing' : 'usageRefresh')}
@@ -515,9 +561,11 @@ function SidebarQuotaBoard({
     : (force ? props.readUsage(true) : props.readUsage()), [explicitRef, readAccountUsage, props.readUsage])
 
   const openAnalytics = useCallback((next: boolean): void => {
-    if (next && activeRef === defaultRef && openUsagePage?.() === true) return
+    // Prefer the sidebar console page whenever its entry is registered; only
+    // fall back to the standalone dialog when the page is unavailable.
+    if (next && openUsagePage?.(activeRef) === true) return
     setAnalyticsOpen(next)
-  }, [activeRef, defaultRef, openUsagePage])
+  }, [activeRef, openUsagePage])
 
   const readDialogQuota = useCallback((ref: string): Promise<GoUsage> => {
     if (readAccountUsage) return readAccountUsage(ref)
@@ -598,6 +646,7 @@ function SidebarQuotaBoard({
       iconRef={iconRef}
       rootRef={rootRef} />
     {props.readAnalytics ? <AnalyticsDialog open={analyticsOpen} onClose={() => { setAnalyticsOpen(false) }}
+      analyticsReady={props.analyticsReady}
       readAnalytics={props.readAnalytics} exportAnalytics={props.exportAnalytics} readQuota={readDialogQuota}
       accounts={displayAccounts} activeRef={activeRef}
       contextKey={JSON.stringify([credentialRevision, config.value?.baseURL, config.value?.proxyURL])}

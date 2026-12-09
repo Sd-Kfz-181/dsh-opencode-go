@@ -71,7 +71,7 @@ export function pageStateOf(overrides: Partial<OpencodeGoSectionState> = {}): Op
     modelLimits: { overridden: false, invalid: false },
     modelLimitDraft: {},
     models: { status: 'idle' },
-    accounts: { entries: [], activeRef: 'OPENCODE_API_KEY', autoSwitch: true, busy: false, blocked: false, refreshing: false },
+    accounts: accountsStateOf([], { autoSwitch: true }),
     ...overrides,
   }
 }
@@ -85,6 +85,8 @@ export function accountsStateOf(
     entries,
     activeRef: entries[0]?.apiKeyEnv ?? 'OPENCODE_API_KEY',
     autoSwitch: false,
+    autoAssignSubagents: false,
+    excludeDefaultFromSubagentPool: false,
     busy: false,
     blocked: false,
     refreshing: false,
