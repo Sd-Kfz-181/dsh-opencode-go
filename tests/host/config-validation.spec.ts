@@ -1,0 +1,212 @@
+import { describe, expect, it } from 'vitest'
+import { readFile } from 'node:fs/promises'
+import { removeRetiredSettings } from '../../src/host/migrations.ts'
+import { SETTING_LIMITS, type NumericFieldLimit, type NumericSetting } from '../../src/shared/setting-limits.ts'
+import { DEFAULT_CONFIG, PlainConfig, assertBaseURL, validateGoConfig } from '../../src/host/config.ts'
+import {
+  DEFAULT_SIDEBAR_QUOTA_STYLE,
+  DEFAULT_SHOW_COMPOSER_USAGE,
+  SIDEBAR_QUOTA_STYLES,
+  DEFAULT_OPENCODE_GO_THEME,
+  OPENCODE_GO_THEMES,
+  PROFILE_ENTRY_ID,
+  SETTINGS_NAMESPACE,
+  accountsOf,
+  assertAccounts,
+  assertProxyURL,
+  RESPONSES_OVERRIDE_MODEL,
+  type OpencodeGoConfig,
+} from '../../src/shared/contracts.ts'
+
+describe('quota and composer appearance configuration', () => {
+  it('defaults the new optional surfaces without changing existing toggles', () => {
+    expect(SIDEBAR_QUOTA_STYLES).toEqual(['segmented', 'gauge', 'compact'])
+    expect(DEFAULT_SIDEBAR_QUOTA_STYLE).toBe('segmented')
+    expect(DEFAULT_SHOW_COMPOSER_USAGE).toBe(true)
+    expect(PlainConfig({})).toMatchObject({ sidebarQuotaStyle: 'segmented', showComposerUsage: true, showSidebarQuota: false })
+    for (const sidebarQuotaStyle of SIDEBAR_QUOTA_STYLES) {
+      expect(PlainConfig({ sidebarQuotaStyle }).sidebarQuotaStyle).toBe(sidebarQuotaStyle)
+    }
+    expect(() => PlainConfig({ sidebarQuotaStyle: 'fancy' as never })).toThrow()
+    expect(() => PlainConfig({ showComposerUsage: 'true' as never })).toThrow()
+  })
+})
+
+function config(patch: Partial<OpencodeGoConfig> = {}): OpencodeGoConfig {
+  return { ...DEFAULT_CONFIG, ...patch }
+}
+
+it.each(Object.keys(SETTING_LIMITS) as NumericSetting[])('matches the shared default and bounds for %s', key => {
+  const { min, max, step, defaultValue }: NumericFieldLimit = SETTING_LIMITS[key]
+  const meta = PlainConfig.dict![key]!.meta
+  expect(DEFAULT_CONFIG[key]).toBe(defaultValue)
+  expect(meta.min).toBe(min)
+  expect(meta.max).toBe(max)
+  expect(meta.step).toBe(step === 'any' ? undefined : step)
+  expect(PlainConfig({ [key]: min })[key]).toBe(min)
+  expect(() => PlainConfig({ [key]: 0 })).toThrow()
+  if (max !== undefined) expect(() => PlainConfig({ [key]: max + 1 })).toThrow()
+  if (step === 1) expect(() => PlainConfig({ [key]: 1.5 })).toThrow()
+})
+
+describe('account pool settings', () => {
+  it('starts with an explicit empty list even with a top-level credential reference', () => {
+    expect(accountsOf(PlainConfig({ apiKeyEnv: 'EXTERNAL' }))).toEqual([])
+  })
+
+  it('validates optional enabled flags and cleans retired settings without rewriting unrelated fields', () => {
+    const account = { id: 'a', name: 'A', apiKeyEnv: 'KEY_A' }
+    const disabled = { id: 'b', name: 'B', apiKeyEnv: 'KEY_B', enabled: false }
+    const raw = {
+      autoSwitch: true, autoAssignSubagents: true, excludeDefaultFromSubagentPool: false,
+      goPlan: 'go-plus',
+      accounts: [{ ...account, participateInSubagentPool: false, plan: 'go' }, { ...disabled, plan: 'go-plus' }], other: 123,
+    }
+    const clean = removeRetiredSettings(raw)
+    expect(clean).toEqual({ accounts: [account, disabled], other: 123 })
+    expect(removeRetiredSettings(clean)).toBe(clean)
+    expect(raw.accounts[1]).toHaveProperty('plan', 'go-plus')
+    expect(raw.accounts[0]).toHaveProperty('participateInSubagentPool', false)
+    expect(PlainConfig({ accounts: [account] }).accounts).toEqual([account])
+    expect(() => PlainConfig({ accounts: [{ ...account, enabled: 'yes' as never }] })).toThrow()
+    expect(() => assertAccounts([{ ...account, enabled: null as never }])).toThrow()
+  })
+})
+
+describe('gateway base URL validation', () => {
+  it('normalizes acceptable addresses', () => {
+    expect(assertBaseURL('https://gateway.example/v1/')).toBe('https://gateway.example/v1')
+    expect(assertBaseURL('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080')
+    expect(assertBaseURL('https://opencode.ai/zen/go/v1')).toBe('https://opencode.ai/inference/go/v1')
+  })
+
+  it.each(['baseURL'] as const)('rejects embedded credentials in %s without echoing them', field => {
+    let message = ''
+    try {
+      assertBaseURL('https://gateway-user:gateway-super-secret@gateway.example/v1', field)
+    } catch (error) {
+      message = String(error)
+    }
+    expect(message).toContain('must not embed credentials')
+    expect(message).toContain(field)
+    expect(message).not.toContain('gateway-super-secret')
+    expect(message).not.toContain('gateway-user:')
+  })
+
+  it.each([
+    ['not-a-url', /is not a valid URL/],
+    ['ftp://gateway.example/v1', /must be http or https/],
+    ['https://gateway.example/v1?tenant=1', /must not carry a query or fragment/],
+    ['https://gateway.example/v1#frag', /must not carry a query or fragment/],
+  ])('keeps rejecting malformed %s', (address, expected) => {
+    expect(() => assertBaseURL(address)).toThrow(expected)
+  })
+
+  it('does not echo a credential-like fragment from an unparseable URL', () => {
+    let message = ''
+    try {
+      assertBaseURL('not a url gateway-user:gateway-super-secret@host')
+    } catch (error) {
+      message = String(error)
+    }
+    expect(message).toContain('[redacted URL]')
+    expect(message).not.toContain('gateway-super-secret')
+  })
+
+  it('validateGoConfig rejects both base URLs before any request is built', () => {
+    expect(() => validateGoConfig(config({ baseURL: 'https://user:secret@gateway.example/v1' })))
+      .toThrow(/baseURL must not embed credentials/)
+    expect(() => validateGoConfig(config())).not.toThrow()
+  })
+})
+
+describe('proxy URL credentials', () => {
+  it('keeps userinfo in proxy addresses and passes configuration validation', () => {
+    const proxy = 'socks5://proxy-user:proxy%40pass@proxy.example:1080'
+    expect(assertProxyURL(proxy)).toContain('proxy-user')
+    expect(() => validateGoConfig(config({ proxyURL: proxy }))).not.toThrow()
+    expect(() => validateGoConfig(config({ proxyURL: 'https://plain.example:8443' }))).not.toThrow()
+  })
+})
+
+describe('appearance theme configuration', () => {
+  it('defaults old profiles to native and accepts exactly native or classic', () => {
+    expect(OPENCODE_GO_THEMES).toEqual(['native', 'classic'])
+    expect(DEFAULT_OPENCODE_GO_THEME).toBe('native')
+    expect(DEFAULT_CONFIG.appearanceTheme).toBe('native')
+    expect(PlainConfig({}).appearanceTheme).toBe('native')
+    expect(PlainConfig({ appearanceTheme: 'native' }).appearanceTheme).toBe('native')
+    expect(PlainConfig({ appearanceTheme: 'classic' }).appearanceTheme).toBe('classic')
+    for (const appearanceTheme of ['system', 'Native', '', true, 1]) {
+      expect(() => PlainConfig({ appearanceTheme: appearanceTheme as never }), JSON.stringify(appearanceTheme)).toThrow()
+    }
+  })
+})
+
+describe('profile entry identity', () => {
+  it('keeps the settings row id in sync with the shipped profile patch entry', async () => {
+    const patch = await readFile(new URL('../../cordis.patch.yml', import.meta.url), 'utf8')
+    const ids = [...patch.matchAll(/^\s*-\s*id:\s*(\S+)\s*$/gm)].map(match => match[1])
+    expect(ids).toContain(PROFILE_ENTRY_ID)
+    expect(PROFILE_ENTRY_ID).toBe('opencode-go')
+    expect(PROFILE_ENTRY_ID).not.toBe(SETTINGS_NAMESPACE)
+    expect(SETTINGS_NAMESPACE).toBe('llm-opencode-go')
+  })
+})
+
+describe('retry policy configuration', () => {
+  it('defaults to normal mode with a 30s maxDelayMs cap to absorb Go 429 Retry-After delays', () => {
+    expect(DEFAULT_CONFIG.retryPolicy).toEqual({
+      mode: 'normal',
+      maxRetries: 5,
+      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+      backoff: {
+        initialDelayMs: 500,
+        maxDelayMs: 30_000,
+        jitterRatio: 0.1,
+      },
+    })
+    expect(PlainConfig({}).retryPolicy).toEqual(DEFAULT_CONFIG.retryPolicy)
+  })
+
+  it('accepts valid normal and always retry policies and rejects invalid bounds', () => {
+    expect(() => validateGoConfig(config({
+      retryPolicy: { mode: 'normal', maxRetries: 3, backoff: { initialDelayMs: 1000, maxDelayMs: 45_000, jitterRatio: 0.2 } },
+    }))).not.toThrow()
+    expect(() => validateGoConfig(config({
+      retryPolicy: { mode: 'always', backoff: { initialDelayMs: 500, maxDelayMs: 60_000, jitterRatio: 0 } },
+    }))).not.toThrow()
+    for (const bad of [
+      { mode: 'normal', maxRetries: -1 },
+      { mode: 'normal', retryableCodes: [] },
+      { mode: 'normal', backoff: { initialDelayMs: 0, maxDelayMs: 30_000 } },
+      { mode: 'normal', backoff: { initialDelayMs: 1000, maxDelayMs: 500 } },
+      { mode: 'always', backoff: { maxDelayMs: 0 } },
+      { mode: 'always', backoff: { jitterRatio: 1.5 } },
+    ] as const) {
+      expect(() => validateGoConfig(config({ retryPolicy: bad as never }))).toThrow()
+    }
+  })
+})
+
+describe('experimental protocol override', () => {
+  it('defaults to an empty map that follows the catalog', () => {
+    expect(DEFAULT_CONFIG.protocolOverrides).toEqual({})
+    expect(() => validateGoConfig(config())).not.toThrow()
+  })
+
+  it('accepts the one supported model with either value', () => {
+    expect(() => validateGoConfig(config({ protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: 'openai-responses' } }))).not.toThrow()
+    expect(() => validateGoConfig(config({ protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: null } }))).not.toThrow()
+  })
+
+  it('refuses any other model, so a typo cannot persist silently', () => {
+    expect(() => validateGoConfig(config({ protocolOverrides: { 'other-model': 'openai-responses' } } as never)))
+      .toThrow(/only supports "deepseek-v4.1-flash"/)
+  })
+
+  it('refuses protocols outside the verified translated route', () => {
+    expect(() => validateGoConfig(config({ protocolOverrides: { [RESPONSES_OVERRIDE_MODEL]: 'openai-completions' } } as never)))
+      .toThrow(/must be "openai-responses" or null/)
+  })
+})
