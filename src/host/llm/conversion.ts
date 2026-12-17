@@ -29,7 +29,8 @@ import {
   type Usage,
 } from '@opencode/ai'
 import type { Api } from './directory.ts'
-import type { AttachmentId, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
+import type { RequestImage } from './image-policy.ts'
+import type { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { prepareMessageImages, type ImageRequestContext } from './images.ts'
 
@@ -106,7 +107,7 @@ function assertSupportedHistory(messages: readonly Message[]): void {
 
 function userContent(
   blocks: readonly ContentBlock[],
-  requestImages: ReadonlyMap<AttachmentId, RequestImageAttachment>,
+  requestImages: ReadonlyMap<AttachmentId, RequestImage | null>,
   resolveImageAccess: ImageAttachmentAccessResolver,
 ): string | (TextPart | MediaPart)[] {
   if (!contentHasImage(blocks)) return extractTextContent(blocks)
@@ -117,7 +118,7 @@ function userContent(
         if (block.text.length > 0) content.push({ type: 'text', text: block.text })
         break
       case 'image': {
-        const version = requestImages.get(block.attachment.attachmentId) as RequestImageAttachment
+        const version = requestImages.get(block.attachment.attachmentId)!
         content.push({
           type: 'text',
           text: requestImageHandleText(block.attachment, version, resolveImageAccess(block.attachment)),
@@ -137,11 +138,16 @@ interface SystemPromptSplit {
   messages: readonly Message[]
 }
 
+// DSH emits each system section and update notice as a separate text block.
+function systemText(content: readonly ContentBlock[]): string {
+  return extractTextContent(content, { separator: '\n\n', trim: true })
+}
+
 function splitSystemPrompt(options: GenerateOptions): SystemPromptSplit {
   if (options.system !== undefined) return { systemPrompt: options.system, messages: options.messages }
   const [first, ...rest] = options.messages
   if (first?.role !== 'system') return { systemPrompt: undefined, messages: options.messages }
-  const text = extractTextContent(first.content)
+  const text = systemText(first.content)
   return { systemPrompt: text.length > 0 ? text : undefined, messages: rest }
 }
 
@@ -161,6 +167,11 @@ export async function toContext(options: GenerateOptions, api: Api, images?: Ima
   const messages: AIMessage[] = []
   const toolNames = new Map<string, string>()
   for (const message of exactMessages) {
+    if (message.role === 'system') {
+      const text = systemText(message.content)
+      if (text) messages.push(AIMessage.user(text))
+      continue
+    }
     if (message.role === 'assistant') {
       const metadata = replayBlocks(message, api, options, warn)
       const parts: AssistantMessage['content'][number][] = []

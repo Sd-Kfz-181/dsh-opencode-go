@@ -16,6 +16,7 @@ import {
 import { SessionId } from '@deepseek-ai/dsh-session'
 import * as OpencodeGo from '../../src/index.ts'
 import { apply } from '../../src/index.ts'
+import { autoEnableModelOps, parseGoModelCatalog } from '../../src/shared/contracts.ts'
 import { configOf, context, mountRemotes, invokeRemote, requestOf } from '../support/host.ts'
 import { closeMockGateways, listingBody, mockGateway, textEvents, fullLiveListing } from '../support/gateway.ts'
 import SettingsForms from '@deepseek-ai/dsh-settings'
@@ -26,11 +27,8 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import {
   AttachmentId,
   AttachmentStore,
-  ImageVariantId,
   type ImageAttachmentLimits,
   type ImageAttachmentRef,
-  type ImageRequestTarget,
-  type RequestImageAttachment,
   type SaveImageAttachment,
   type StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
@@ -558,27 +556,10 @@ describe("route lifecycle", () => {
         attachmentId,
         mediaType: 'image/png',
         bytes: 1,
-        width: 4096,
-        height: 4096,
+        width: 1,
+        height: 1,
       }
-      const readImageRequest = vi.fn((
-        value: ImageAttachmentRef,
-        _policy: ImageRequestTarget,
-        _signal?: AbortSignal,
-      ): Promise<RequestImageAttachment> => (
-        Promise.resolve({
-          variantId: ImageVariantId(`sha256:${'b'.repeat(64)}`),
-          attachment: value,
-          data: Uint8Array.of(1),
-          mediaType: value.mediaType,
-          bytes: 1,
-          width: value.width,
-          height: value.height,
-          depth: 'uchar',
-          space: 'srgb',
-          hasAlpha: true,
-        })
-      ))
+      const read = vi.fn(async (value: ImageAttachmentRef, _signal?: AbortSignal) => ({ ref: value, data: Uint8Array.of(1) }))
 
       class LateAttachmentStore extends AttachmentStore {
         readonly imageLimits: ImageAttachmentLimits = {
@@ -598,20 +579,12 @@ describe("route lifecycle", () => {
           return Promise.reject(new Error('not used'))
         }
 
-        readImage(_value: ImageAttachmentRef): Promise<StoredImageAttachment> {
-          return Promise.reject(new Error('not used'))
+        readImage(value: ImageAttachmentRef, signal?: AbortSignal): Promise<StoredImageAttachment> {
+          return read(value, signal)
         }
 
         override imageHostPath(_ref: ImageAttachmentRef): string {
           return HOST_IMAGE_PATH
-        }
-
-        override readImageRequest(
-          value: ImageAttachmentRef,
-          policy: ImageRequestTarget,
-          signal?: AbortSignal,
-        ): Promise<RequestImageAttachment> {
-          return readImageRequest(value, policy, signal)
         }
       }
 
@@ -631,8 +604,7 @@ describe("route lifecycle", () => {
         })],
       })) chunks.push(chunk)
 
-      const target = ctx.llm.imageRequestTarget('dsh-opencode-go', 'deepseek-v4.1-flash', ref)
-      expect(readImageRequest).toHaveBeenCalledWith(ref, target, expect.any(AbortSignal))
+      expect(read).toHaveBeenCalledWith(ref, expect.any(AbortSignal))
       expect(JSON.stringify(gateway.bodies[0])).toContain(MODEL_IMAGE_PATH)
       expect(chunks.find(chunk => chunk.type === 'finish')).toMatchObject({ reason: { kind: 'stop' } })
     })
@@ -999,6 +971,66 @@ describe('profile forms and live configuration', () => {
     expect(view().value).toMatchObject({ enabled: true, proxyURL: '' })
     expect(entry.fiber).toBe(fiber)
     expect(gateway.modelListings).toBe(1)
+  })
+
+  it('keeps current picker entries when auto-enable is switched off and hides subsequent additions', async () => {
+    const gateway = await mockGateway({ status: 200, body: listingBody(['a', 'b']) })
+    const { ctx, view } = await profile(gateway.url)
+    const read = async () => parseGoModelCatalog(await invokeRemote(ctx, { namespace: 'opencodeGoModels', method: 'read', args: {} }))
+    const ids = async () => (await ctx.llm.listModels('dsh-opencode-go')).map(model => model.id)
+    await expect.poll(() => ctx.llm.listProviders()).toHaveLength(1)
+    const catalog = await read()
+    expect(await ids()).toEqual(['a', 'b'])
+    const { value, revision } = view()
+    await ctx.settings.mutate('opencode-go', autoEnableModelOps(catalog.models, value as OpencodeGoConfig, false), revision)
+    expect(view().user).toMatchObject({ autoEnableNewModels: false, knownModelIds: ['a', 'b'] })
+    expect(view().user).not.toHaveProperty('modelVisibility')
+    expect(await ids()).toEqual(['a', 'b'])
+    gateway.setModelListing(200, modelsDocument({ a: modelEntry({ status: 'deprecated' }), b: modelEntry(), c: modelEntry() }))
+    const refreshed = await read()
+    expect(refreshed.models.map(model => model.id)).toContain('c')
+    expect(await ids()).toEqual(['b'])
+    const saved = view()
+    await ctx.settings.mutate('opencode-go', autoEnableModelOps(refreshed.models, saved.value as OpencodeGoConfig, true), saved.revision)
+    expect(view().user).not.toHaveProperty('modelVisibility')
+    expect(view().value).toMatchObject({ autoEnableNewModels: true, knownModelIds: [], deferredModelIds: ['c'] })
+    expect(await ids()).toEqual(['b'])
+  })
+
+  it('treats a model absent when auto-enable resumes as a future addition when it returns', async () => {
+    const gateway = await mockGateway({ status: 200, body: listingBody(['a', 'b']) })
+    const { ctx, view } = await profile(gateway.url, { autoEnableNewModels: false, knownModelIds: ['a'] })
+    const read = async () => parseGoModelCatalog(await invokeRemote(ctx, { namespace: 'opencodeGoModels', method: 'read', args: {} }))
+    const ids = async () => (await ctx.llm.listModels('dsh-opencode-go')).map(model => model.id)
+    await expect.poll(() => ctx.llm.listProviders()).toHaveLength(1)
+    expect(await ids()).toEqual(['a'])
+    gateway.setModelListing(200, listingBody(['a']))
+    const catalog = await read()
+    const { value, revision } = view()
+    await ctx.settings.mutate('opencode-go', autoEnableModelOps(catalog.models, value as OpencodeGoConfig, true), revision)
+    gateway.setModelListing(200, listingBody(['a', 'b']))
+    await read()
+    expect(await ids()).toEqual(['a', 'b'])
+  })
+
+  it('refreshes the picker when only the default visibility changes and preserves explicit choices', async () => {
+    const gateway = await mockGateway({ status: 200, body: listingBody(['approved', 'hidden', 'new']) })
+    const { ctx, entry, fiber } = await profile(gateway.url, {
+      modelVisibility: { approved: true, hidden: false }, autoEnableNewModels: false,
+    })
+    const ids = async () => (await ctx.llm.listModels('dsh-opencode-go')).map(model => model.id)
+    await expect.poll(() => ctx.llm.listProviders()).toHaveLength(1)
+    expect(await ids()).toEqual(['approved'])
+    const updated = vi.fn()
+    ctx.on('llm/models-updated', updated)
+    await ctx.settings.update('opencode-go', { autoEnableNewModels: true })
+    expect(updated).toHaveBeenCalledWith('dsh-opencode-go')
+    expect(await ids()).toEqual(['approved', 'new'])
+    updated.mockClear()
+    await ctx.settings.update('opencode-go', { autoEnableNewModels: false })
+    expect(updated).toHaveBeenCalledWith('dsh-opencode-go')
+    expect(await ids()).toEqual(['approved'])
+    expect(entry.fiber).toBe(fiber)
   })
 
   it('upgrades a previous profile and persists transport without remounting or enabling a legacy route', async () => {

@@ -1,12 +1,12 @@
 import { vi, describe, expect, it } from 'vitest'
 import {
   AttachmentId,
-  ImageVariantId,
   type AttachmentStore,
   type ImageAttachmentRef,
 } from '@deepseek-ai/dsh-attachment'
 import {
   createAssistantMessage,
+  createMessage,
   createSystemMessage,
   createUserMessage,
   createToolResultMessage,
@@ -23,13 +23,10 @@ import { requestOf } from '../support/host.ts'
 const convert = (options: ReturnType<typeof requestOf>, access?: ImageRequestContext) =>
   toContext(options, 'chat-completions', access)
 
-const imageTarget = { width: 2048, height: 2048, maxImageBytes: 1024, imageTargetBytes: 1024 }
-
-function images(readImageRequest = vi.fn()): ImageRequestContext {
+function images(readImage = vi.fn()): ImageRequestContext {
   return {
-    attachments: { readImageRequest } as unknown as AttachmentStore,
+    attachments: { readImage } as unknown as AttachmentStore,
     resolveImageAccess: () => undefined,
-    resolveImageTarget: () => imageTarget,
   }
 }
 
@@ -104,6 +101,10 @@ describe('OpenCode stream outcomes', () => {
 
 describe('current history roles and durable replay', () => {
   const callId = ToolCallId('lookup-1')
+  const system = (...texts: string[]) => createMessage({
+    role: 'system', source: { kind: 'system-prompt' },
+    content: texts.map(text => ({ type: 'text' as const, text })),
+  })
   const user = (content: ContentBlock[]) => createUserMessage({ content, source: { kind: 'plugin', plugin: 'conversion-test' } })
   const assistant = () => createAssistantMessage({
     content: [{ type: 'reasoning', text: 'think' }, { type: 'text', text: 'checking' }, { type: 'tool-call', id: callId, name: 'lookup', arguments: '{"path":"a.txt"}' }],
@@ -126,7 +127,35 @@ describe('current history roles and durable replay', () => {
     ])
   })
 
-  it('joins text blocks without trimming whitespace or inserting separators', async () => {
+  it('separates system prompt sections while preserving Markdown within each block', async () => {
+    const context = await convert(requestOf({ messages: [
+      system('Block A', '## Section\nBlock B', 'Block C'),
+    ] }))
+    expect(context.system).toBe('Block A\n\n## Section\nBlock B\n\nBlock C')
+    expect(context.messages).toEqual([])
+  })
+
+  it('separates an in-history system notice from its replacement instructions', async () => {
+    const context = await convert(requestOf({ system: 'explicit', messages: [
+      user([{ type: 'text', text: 'continue' }]),
+      system('Replace the earlier instructions.\n', '  ', '  New instructions.'),
+    ] }))
+    expect(context.system).toBe('explicit')
+    expect(context.messages).toMatchObject([
+      { role: 'user', content: [{ text: 'continue' }] },
+      { role: 'user', content: [{ text: 'Replace the earlier instructions.\n\nNew instructions.' }] },
+    ])
+  })
+
+  it('omits blank system prompts and updates without creating empty user turns', async () => {
+    const context = await convert(requestOf({ messages: [
+      system('', ' \n '), user([{ type: 'text', text: 'hello' }]), system(' ', ''),
+    ] }))
+    expect(context.system).toBeUndefined()
+    expect(context.messages).toMatchObject([{ role: 'user', content: [{ text: 'hello' }] }])
+  })
+
+  it('joins user and tool text blocks without trimming whitespace or inserting separators', async () => {
     const content: ContentBlock[] = [{ type: 'text', text: '  first\n' }, { type: 'text', text: ' second ' }]
     const context = await convert(requestOf({ messages: [
       user(content), createToolResultMessage({ callId, content, isError: false }),
@@ -183,7 +212,7 @@ describe('current history roles and durable replay', () => {
     ]) {
       const access = images()
       await expect(Promise.resolve().then(() => mode === 'text' ? convert(options) : convert(options, access))).rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
-      expect(access.attachments.readImageRequest).not.toHaveBeenCalled()
+      expect(access.attachments.readImage).not.toHaveBeenCalled()
     }
   })
 })
@@ -193,8 +222,7 @@ describe('image attachments and durable offloading', () => {
   const user = (blocks: ContentBlock[]) => createUserMessage({ content: blocks, source: { kind: 'plugin', plugin: 'test' } })
   function fixture() {
     const read = vi.fn(async (attachment: ImageAttachmentRef) => ({
-      variantId: ImageVariantId('sha256:' + 'b'.repeat(64)), attachment, data: Uint8Array.of(1, 2, 3), bytes: 3,
-      mediaType: attachment.mediaType, width: 2048, height: 2048, depth: 'uchar' as const, space: 'srgb' as const, hasAlpha: true,
+      ref: attachment, data: Uint8Array.of(1, 2, 3),
     }))
     return { read, access: images(read) }
   }
@@ -205,11 +233,11 @@ describe('image attachments and durable offloading', () => {
     expect(estimate(true)).toBeLessThan(estimate(false))
   })
 
-  it('prepares a repeated attachment once, preserving every occurrence and the adapter target', async () => {
+  it('prepares a repeated attachment once, preserving every occurrence', async () => {
     const { read, access } = fixture(), image = ref()
     const options = requestOf({ messages: [user([{ type: 'text', text: 'images' }, { type: 'image', attachment: image }, { type: 'image', attachment: image }])] })
     const result = await convert(options, access)
-    expect(read).toHaveBeenCalledExactlyOnceWith(image, imageTarget, expect.any(AbortSignal))
+    expect(read).toHaveBeenCalledExactlyOnceWith(image, expect.any(AbortSignal))
     const content = result.messages[0]!.content
     const assets = content.flatMap(block => block.type === 'media' ? [block.media] : [])
     expect(assets.map(asset => asset.source.type)).toEqual(['bytes', 'bytes'])
@@ -227,7 +255,7 @@ describe('image attachments and durable offloading', () => {
   it('projects durable offloaded occurrences to text and reads only retained attachments', async () => {
     const { read, access } = fixture(), old = ref(), recent = ref(2)
     const context = await convert(requestOf({ messages: [user([{ type: 'image', attachment: old, offloaded: true }, { type: 'image', attachment: recent }])] }), access)
-    expect(read).toHaveBeenCalledExactlyOnceWith(recent, expect.any(Object), expect.any(AbortSignal))
+    expect(read).toHaveBeenCalledExactlyOnceWith(recent, expect.any(AbortSignal))
     expect(JSON.stringify(context.messages)).toContain(old.attachmentId)
     expect((context.messages[0]!.content as any[]).filter(block => block.type === 'media')).toHaveLength(1)
   })
@@ -245,7 +273,7 @@ describe('image attachments and durable offloading', () => {
     const error = new Error('failed image')
     const stalled = new Promise<never>(() => {})
     const signals: AbortSignal[] = []
-    const readImageRequest = vi.fn(async (image: ImageAttachmentRef, _policy: unknown, signal: AbortSignal) => {
+    const readImage = vi.fn(async (image: ImageAttachmentRef, signal: AbortSignal) => {
       signals.push(signal)
       if (image.attachmentId === ref(1).attachmentId) throw error
       return stalled
@@ -253,8 +281,8 @@ describe('image attachments and durable offloading', () => {
     const options = requestOf({ messages: [user(Array.from({ length: 6 }, (_, index) => ({
       type: 'image', attachment: ref(index + 1),
     })))] })
-    await expect(convert(options, images(readImageRequest))).rejects.toBe(error)
-    expect(readImageRequest).toHaveBeenCalledTimes(4)
+    await expect(convert(options, images(readImage))).rejects.toBe(error)
+    expect(readImage).toHaveBeenCalledTimes(4)
     expect(signals.every(signal => signal.aborted && signal.reason === error)).toBe(true)
   })
 

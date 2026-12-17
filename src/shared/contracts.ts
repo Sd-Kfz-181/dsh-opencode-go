@@ -215,6 +215,9 @@ export interface OpencodeGoConfig {
   usagePillStyle: UsagePillStyle
   usagePillBorder: boolean
   appearanceTheme: OpencodeGoTheme
+  autoEnableNewModels?: boolean
+  knownModelIds?: string[]
+  deferredModelIds?: string[]
   modelVisibility?: Record<string, boolean>
   /**
    * Experimental opt-in routing: send the one supported model with the Responses
