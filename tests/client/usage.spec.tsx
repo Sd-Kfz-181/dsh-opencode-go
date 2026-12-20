@@ -269,15 +269,16 @@ describe("conversation usage", () => {
     expect(trigger().classList.contains(css.borderless)).toBe(true)
 
     await act(async () => { pill.publish({ value: { usageDisplay: 'always', usagePillStyle: 'concentric', usagePillBorder: true } }) })
-    expect(trigger().querySelectorAll('svg')).toHaveLength(1)
-    expect(trigger().querySelectorAll('circle')).toHaveLength(4)
+    expect(trigger().querySelector(`.${css.compactIcon}[data-level="limited"] svg`)).toBeTruthy()
+    expect(trigger().querySelectorAll(`.${css.fullReading} svg`)).toHaveLength(1)
+    expect(trigger().querySelectorAll(`.${css.fullReading} circle`)).toHaveLength(4)
     expect(trigger().querySelector(`.${triggerStyle.ringArc}[data-role="rolling"]`)?.getAttribute('data-level')).toBe('high')
     expect(trigger().querySelector(`.${triggerStyle.ringArc}[data-role="weekly"]`)?.getAttribute('data-level')).toBe('limited')
     expect(trigger().querySelector(`.${css.valTone}[data-level="high"]`)?.textContent).toBe('85%')
     expect(trigger().querySelector(`.${css.valTone}[data-level="limited"]`)?.textContent).toBe('100%!')
 
     await act(async () => { pill.publish({ value: { usageDisplay: 'always', usagePillStyle: 'rings', usagePillBorder: false } }) })
-    expect(trigger().querySelectorAll('svg')).toHaveLength(2)
+    expect(trigger().querySelectorAll(`.${css.fullReading} svg`)).toHaveLength(2)
     expect(trigger().classList.contains(css.borderless)).toBe(true)
 
     await act(async () => { pill.publish({ value: { usageDisplay: 'always', usagePillStyle: 'bars', usagePillBorder: true } }) })
@@ -780,7 +781,7 @@ describe("conversation usage", () => {
     })
     placement.setOverlayReady(true)
     const host = usageSettings({ showSidebarQuota: true, accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' })
-    const readAccountUsage = vi.fn(async () => ({ ...usage, source: 'ACCOUNT_A' }))
+    const readAccountUsage = vi.fn(async () => ({ ...usage, monthly: { ...usage.monthly, percent: 97 }, source: 'ACCOUNT_A' }))
     const props = {
       settings: host.form, usageStore: testUsageStore(vi.fn(), readAccountUsage),
       describeCredentials: vi.fn(async () => ({ ACCOUNT_A: { configured: true }, ACCOUNT_B: { configured: true } })), t,
@@ -800,6 +801,10 @@ describe("conversation usage", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     const pill = screen.getByRole('group', { name: /OpenCode Go quota/i })
     expect(pill.classList.contains(sidebar.sidebarCompactPill)).toBe(true)
+    const month = pill.querySelector(`.${css.monthAlert}[data-level="high"]`)
+    expect(month?.textContent).toBe(`${en.usageMonthShort} 97%`)
+    expect(month?.previousElementSibling?.classList.contains(css.sep)).toBe(true)
+    expect(month?.previousElementSibling?.textContent).toBe(' · ')
     expect(pill.textContent).toContain('0%')
     expect(pill.textContent).toContain('10%')
     expect(pill.textContent).toContain('Primary')
@@ -1361,7 +1366,10 @@ describe("conversation usage", () => {
         t={t} />)
     })
     expect(trigger().textContent).toContain(`${en.usageMonthShort} 92%`)
-    expect(trigger().querySelector(`.${css.monthAlert}[data-level="high"]`)).not.toBeNull()
+    const monthAlert = trigger().querySelector(`.${css.monthAlert}[data-level="high"]`)
+    expect(monthAlert).not.toBeNull()
+    expect(monthAlert?.textContent).toBe(`${en.usageMonthShort} 92%`)
+    expect(trigger().querySelectorAll(`.${css.suffixSep}`).length).toBeGreaterThanOrEqual(2)
 
     showDetails()
     await act(async () => {
@@ -1877,7 +1885,7 @@ describe("conversation usage", () => {
     const read = vi.fn().mockResolvedValue(usage)
     const selectAccount = vi.fn().mockResolvedValue(true)
     await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(read)} t={t} selectAccount={selectAccount} />) })
-    showDetails()
+    fireEvent.click(trigger().querySelector(`.${css.compactIcon} svg`)!)
     fireEvent.click(switchButton())
     const list = screen.getByRole('listbox', { name: en.accountSwitchTitle })
     const options = within(list).getAllByRole('option')

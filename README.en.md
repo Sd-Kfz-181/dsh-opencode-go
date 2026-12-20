@@ -17,9 +17,9 @@ Use **OpenCode Go** models in [DeepSeek Harness (DSH)](https://github.com/deepse
 
 You'll need **DSH 0.3.x** (starting with 0.3.0-rc.1) and an **OpenCode Go API key**.
 
-1. Download [dsh-opencode-go-0.7.3.tgz](dsh-opencode-go-0.7.3.tgz). Leave it compressed.
+1. Download [dsh-opencode-go-0.7.4.tgz](dsh-opencode-go-0.7.4.tgz). Leave it compressed.
 2. In DSH Desktop, DSH Web or DS Bot, open **Plugins → Add plugin** and enter the full local path to the package. Select **Install → Enable now**, then fully restart the app or `dsh web`.
-3. Go to **Settings → OpenCode Go → Overview**, select **Add account**, and enter an account name and your API key.
+3. Go to **Settings → OpenCode Go → General**, select **Add account**, and enter an account name and your API key.
 4. In a conversation, select a model under **DSH OpenCode Go**. The quota indicator should appear beside the composer.
 
 **Upgrading?** Remove the old version from the plugin list before installing the new package. Your saved accounts and settings carry over. Check the account pool after upgrading and disable any accounts you want to keep out of everyday chats.
@@ -46,8 +46,8 @@ The native panels require a recent DSH Go app and a local engine. For SSH or rel
 From the download directory, run the command for your profile.
 
 ```sh
-dsh plugin --profile web add ./dsh-opencode-go-0.7.3.tgz
-dsh plugin --profile headless add ./dsh-opencode-go-0.7.3.tgz
+dsh plugin --profile web add ./dsh-opencode-go-0.7.4.tgz
+dsh plugin --profile headless add ./dsh-opencode-go-0.7.4.tgz
 ```
 
 For Headless, follow the [account and default model example](examples/headless.patch.yml). If your old profile only sets `apiKeyEnv`, add an `accounts` entry as shown.
@@ -82,7 +82,7 @@ An empty `knownModelIds` list keeps no models enabled by default. To preserve an
 
 ## Features
 
-Enable **Sidebar entry** in **Settings → OpenCode Go → Overview** to open the console from the sidebar.
+Enable **Sidebar entry** in **Settings → OpenCode Go → Appearance → Sidebar** to open the console from the sidebar.
 
 ![DSH Desktop with the sidebar quota card and chat composer](assets/readme/dsh-desktop-overview.png)
 
@@ -90,6 +90,7 @@ Enable **Sidebar entry** in **Settings → OpenCode Go → Overview** to open th
 - **Manage up to 20 accounts**. New chats and subagents share the load. Existing chats keep their account when possible. The plugin can switch accounts automatically when you hit a rate limit, or you can switch manually.
 - **Track usage and spending**. In **Usage**, compare requests, tokens, cache hit rate and spending for today or the last 7, 30 or 90 days. Viewing another account’s report leaves your chat on its current account.
 - **Choose models**. Compare prices, context windows and output limits. Hide models you rarely use and adjust reasoning effort in chat where supported.
+- **Remember reasoning effort**. By default, desktop and web clients remember your last choice per model locally. Switching models or reopening a main chat restores it and updates the DSH selection for new chats. Default restores the provider default. Off is a separate choice. Disable or clear these preferences under Models. Clearing leaves existing chats unchanged. A complete catalog refresh removes delisted models.
 - **Choose a model protocol (experimental)**. Under **Settings → OpenCode Go → Advanced settings → Protocol → DeepSeek V4.1 Flash protocol** (the `protocolOverrides` config key), choose “Auto” or “OpenAI Responses”. The [official documentation](https://opencode.ai/docs/console/harnesses#base-urls) states that every text model also answers on the other documented APIs, with Console translating, while `/models` only declares the native protocol. Choosing Responses sends that model to `/openai/v1/responses` for Console to translate and applies to requests dispatched after saving; Auto restores the catalog protocol. That route is not part of the model listing and is experimental, so it is not guaranteed to provide every native-Responses feature (such as the stateful store or prompt-cache fields).
 - **Customize the display**. Choose from two themes and five quota styles. You can also pop the sidebar quota card out and move it around the window.
 

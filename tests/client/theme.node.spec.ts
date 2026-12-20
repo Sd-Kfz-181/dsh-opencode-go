@@ -256,16 +256,37 @@ describe('model split-pane scroll contract', () => {
     return matches.map(match => match[2] ?? '').join('\n')
   }
 
-  it('bounds the model grid row track so both panes overflow independently inside auto-height shells', () => {
+  it('bounds the model grid row track so both panes overflow independently', () => {
     const layoutBody = allRuleBodies(modelsCss, '.modelLayout')
     expect(layoutBody).toMatch(/grid-template-rows:\s*minmax\(0,\s*1fr\)/)
     expect(layoutBody).toMatch(/max-height:\s*clamp\(/)
     const pageLayoutBody = allRuleBodies(modelsCss, '.cardModelsPage .modelLayout')
     expect(pageLayoutBody).toMatch(/max-height:\s*none/)
-    expect(allRuleBodies(modelsCss, '.cardModelsPage .modelDetails')).toMatch(/overflow:\s*visible/)
+    expect(allRuleBodies(modelsCss, '.cardModelsPage .modelDetails')).not.toMatch(/overflow(?:-y)?:\s*visible/)
     const stackedMatch = modelsCss.match(/@container\s*\(max-width:\s*440px\)\s*\{([\s\S]*?)\n\}/)
     expect(stackedMatch, '@container (max-width: 440px) block must exist').not.toBeNull()
     expect(stackedMatch![1]).toMatch(/grid-template-rows:\s*auto/)
+  })
+
+  it('keeps the tab strip visible and lets the page scroll below the pane minimum', () => {
+    const pageSource = readFileSync(new URL('../../src/client/pages/Page.tsx', import.meta.url), 'utf8')
+    expect(pageSource).toContain('data-page-tab={tab}')
+    expect(allRuleBodies(pageCss, '.tabs')).toMatch(/flex:\s*none/)
+    expect(allRuleBodies(pageCss, '.scroller')).toMatch(/overflow-y:\s*auto/)
+    expect(allRuleBodies(pageCss, ".root[data-page-tab='models'] .scroller")).toMatch(/display:\s*flex/)
+    expect(allRuleBodies(pageCss, ".root[data-page-tab='models'] .body")).toMatch(/display:\s*flex/)
+    for (const selector of ['page', 'body', 'settingsPage']) {
+      const body = allRuleBodies(pageCss, `.root[data-page-tab='models'] .${selector}`)
+      expect(body, selector).toMatch(/flex:\s*1 0 auto/)
+    }
+    for (const selector of ['.cardModelsPage', '.cardModelsPage > .modelsBody', '.cardModelsPage .modelPanel', '.limitsEditor']) {
+      expect(allRuleBodies(modelsCss, selector), selector).toMatch(/flex:\s*1 0 auto/)
+    }
+  })
+
+  it('reserves space for the split panes without sizing the page to the entire catalog', () => {
+    expect(allRuleBodies(modelsCss, '.cardModelsPage .modelLayout')).toMatch(/min-height:\s*144px/)
+    expect(modelsCss).toMatch(/@media\s*\(height > 480px\)\s*\{\s*@container\s*\(width > 440px\)\s*\{\s*\.cardModelsPage \.modelLayout\s*\{\s*contain:\s*size/)
   })
 
   it('keeps both model panes scrollable with parent scroll chaining and contained outer scrollers', () => {
@@ -348,5 +369,18 @@ describe('history dialog KPI grid (#132)', () => {
     expect(block).toMatch(/\.kpis\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/)
     expect(analyticsCss).toMatch(/\.kpis strong\s*\{[^}]*font:\s*\d+\s+var\(--go-fs-xl\)/)
     expect(block, 'a dialog-sized rule must not depend on the viewport').not.toMatch(/\d+(?:\.\d+)?vw/)
+  })
+})
+
+describe('usage pill monthly alert alignment', () => {
+  const pillCss = readFileSync(new URL('../../src/client/usage/UsagePill.module.css', import.meta.url), 'utf8')
+
+  it('keeps monthly alerts aligned with the pill reading font and symmetric separators', () => {
+    const alert = pillCss.match(/(?:^|\n)\.monthAlert\s*\{([^}]*)\}/)
+    expect(alert, '.monthAlert rule must exist').not.toBeNull()
+    expect(alert![1]).toMatch(/font-family:\s*var\(--go-font\)/)
+    expect(alert![1]).toMatch(/font-size:\s*inherit/)
+    expect(alert![1]).toMatch(/line-height:\s*inherit/)
+    expect(pillCss).toMatch(/\.suffixSep\s*\{[^}]*margin-inline:\s*-4px/)
   })
 })
