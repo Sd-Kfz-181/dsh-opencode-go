@@ -3,7 +3,7 @@ import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { Translate } from '../i18n/index.ts'
 import { type HostScheme, HostSchemeProvider, useGoThemeTokens } from '../theme/host-scheme.ts'
 import { themeStyle } from '../theme/tokens.ts'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { OpencodeGoSectionFace, OpencodeGoSectionState } from './controller.ts'
 import { STAGED_TEXT_FIELDS } from './controller.ts'
 import { type ConnectionProbeInput, type ProbeEndpointResult } from '../../shared/contracts.ts'
@@ -18,11 +18,18 @@ type SettingsTab = typeof SETTINGS_TABS[number]
 
 export type { OpencodeGoSectionState } from './controller.ts'
 
+export interface PageOpenHandle {
+  subscribe: (listener: () => void) => () => void
+  isAvailable: () => boolean
+  open: () => void
+}
+
 export interface OpencodeGoSectionInjected extends OpencodeGoSectionFace {
   t: Translate
   hostScheme?: HostScheme
   getLocale?: () => string
   openPage?: () => void
+  pageOpen?: PageOpenHandle
   probeConnection?: (input: ConnectionProbeInput) => Promise<ProbeEndpointResult>
 }
 
@@ -35,6 +42,8 @@ export function hasSectionProps(props: OpencodeGoSectionProps): props is Section
     && typeof props.save === 'function' && typeof props.discard === 'function'
     && typeof props.loadModels === 'function' && typeof props.setEnabled === 'function' && typeof props.setSidebarEntry === 'function'
     && typeof props.setAutoEnableNewModels === 'function' && typeof props.setModelEnabled === 'function'
+    && typeof props.setModelDefaultEffort === 'function'
+    && typeof props.setModelContextWindow === 'function'
     && typeof props.loadAccounts === 'function' && typeof props.addAccount === 'function' && typeof props.renameAccount === 'function'
     && typeof props.removeAccount === 'function' && typeof props.setAccountEnabled === 'function'
     && typeof props.replaceAccountKey === 'function' && typeof props.refreshPool === 'function'
@@ -65,10 +74,12 @@ export function SettingsContent({ tab, state, actions, locale, surface }: {
       return <ModelsSettings state={state} t={t} locale={locale} disabled={disabled} surface={surface}
         setAutoEnableNewModels={actions.setAutoEnableNewModels}
         setModelEnabled={actions.setModelEnabled} loadModels={actions.loadModels}
+        setModelDefaultEffort={actions.setModelDefaultEffort}
+        setModelContextWindow={actions.setModelContextWindow}
         />
     case 'appearance':
       return <AppearanceSettings state={state} t={t} disabled={disabled} saving={state.saving}
-        onEdit={edit} resetField={resetField} surface={surface}
+        onEdit={edit} onEditMany={actions.editMany} resetField={resetField} surface={surface}
         setSidebarEntry={surface === 'settings' ? actions.setSidebarEntry : undefined} />
     case 'advanced':
       return <AdvancedSettings state={state} t={t} locale={locale} disabled={disabled} saving={state.saving}
@@ -81,13 +92,24 @@ export function OpencodeGoSection(props: OpencodeGoSectionProps) {
   return <HostSchemeProvider source={props.hostScheme}><Loaded {...props} /></HostSchemeProvider>
 }
 
+const noopSubscribe = () => () => {}
+
 function Loaded(props: SectionProps) {
   const { t, useOpencodeGo } = props
   const state = useOpencodeGo(snapshot => snapshot)
   const locale = props.getLocale?.()
-  const tokens = useGoThemeTokens(state.appliedAppearanceTheme)
+  const tokens = useGoThemeTokens()
   const [tab, setTab] = useState<SettingsTab>('overview')
   const pageBodyRef = useRef<HTMLDivElement | null>(null)
+  const staticOpenPage = useCallback(() => Boolean(props.openPage), [props.openPage])
+  const pageAvailable = useSyncExternalStore(
+    props.pageOpen?.subscribe ?? noopSubscribe,
+    props.pageOpen?.isAvailable ?? staticOpenPage,
+    props.pageOpen?.isAvailable ?? staticOpenPage,
+  )
+  const handleOpenPage = props.pageOpen
+    ? (pageAvailable ? props.pageOpen.open : undefined)
+    : props.openPage
   useEffect(() => {
     if (pageBodyRef.current && pageBodyRef.current.scrollTop > 0) {
       pageBodyRef.current.scrollTop = 0
@@ -104,7 +126,7 @@ function Loaded(props: SectionProps) {
   const enabledSummary = state.enabled ? t('enabledHint') : t('enabledOff')
   const advancedOverridden = STAGED_TEXT_FIELDS.some(field => state[field].overridden)
   const advancedMarked = state.dirty || advancedOverridden
-  const modelsIssue = state.pickerFailed || state.models.status === 'failed' || state.models.status === 'ready' && state.models.stale
+  const modelsIssue = state.pickerFailed || state.effortFailed || state.models.status === 'failed' || state.models.status === 'ready' && state.models.stale
   const tabs: { id: SettingsTab; label: string; mark?: 'override' | 'issue' }[] = [
     { id: 'overview', label: t('settingsTabOverview') },
     { id: 'models', label: t('settingsTabModels'), mark: modelsIssue ? 'issue' : undefined },
@@ -115,10 +137,10 @@ function Loaded(props: SectionProps) {
     <div className={css.page} style={themeStyle(tokens)}>
       <div ref={pageBodyRef} className={css.pageBody}>
       <div className={css.pageTop}>
-        {props.openPage
+        {handleOpenPage
           ? <div className={css.head}>
             <h2 className={css.title}>{t('titleLabel')}</h2>
-            <Button variant="outline" size="sm" onClick={props.openPage}>{t('openFullPage')}</Button>
+            <Button variant="outline" size="sm" onClick={() => { handleOpenPage() }}>{t('openFullPage')}</Button>
           </div>
           : <h2 className={css.title}>{t('titleLabel')}</h2>}
       </div>

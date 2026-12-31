@@ -1,13 +1,16 @@
 import { LlmError, attributionHeaders, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { deadline, idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
-import { DEFAULT_REQUEST_PREPARATION_TIMEOUT_MS, type OpencodeGoConfig } from '../../shared/contracts.ts'
+import { DEFAULT_REQUEST_PREPARATION_TIMEOUT_MS, modelDefaultEffortOf, type OpencodeGoConfig } from '../../shared/contracts.ts'
 import type { DirectoryModel } from './directory.ts'
 import { waitWithSignal, type ProxyTransport } from '../transport.ts'
 import { toContext, toStreamChunks } from './conversion.ts'
+import { hasGoOutput, hasPositiveUsage } from './failover.ts'
 import { ImageProcessor } from './image-processor.ts'
 import { ImageLimits } from './image-limits.ts'
 import { imageContextForRequest, type OpencodeGoImageAccess } from './images.ts'
-import { ambiguousDelivery, Inference, initialTransport, TransportTiming, type SocketSettings } from './inference.ts'
+import { ambiguousDelivery, Inference, RESPONSES_MIN_OUTPUT_TOKENS, type SocketSettings } from './inference.ts'
+import { TransportTiming } from './timing.ts'
+import { isResponsesApi, selectTransport } from './transport-policy.ts'
 import { contextBudget } from './replay.ts'
 
 const CONTEXT_MARGIN = 4_096
@@ -35,10 +38,12 @@ export interface OpencodeGoRequestExecutorOptions {
 interface OpencodeGoRequestSnapshot {
   config: OpencodeGoConfig
   model: DirectoryModel
+  accountAttempt: number
   credentialVersion: number
   sessionId: string
   checkApiKey: (key: string) => void
   beforeSend: () => void
+  onOutputStarted?: () => void
 }
 
 export class OpencodeGoRequestExecutor {
@@ -60,22 +65,30 @@ export class OpencodeGoRequestExecutor {
     const title = options.purpose === 'session-title'
     const thinkingBudget = title ? model.titleThinkingBudget : undefined
     const requested = options.maxTokens ?? (title ? TITLE_OUTPUT_RESERVE + (thinkingBudget ?? 0) : undefined)
-    const effort = options.reasoningEffort ?? (title ? titleEffort(model) : undefined)
+    const effort = options.reasoningEffort ?? (title ? titleEffort(model) : modelDefaultEffortOf(model, config))
     if (options.reasoningEffort !== undefined && !model.efforts.includes(options.reasoningEffort)) {
       throw new LlmError(`opencode-go model "${model.id}" does not support reasoning effort "${effort}"`, 'UNSUPPORTED_REASONING_EFFORT')
     }
 
     const budget = contextBudget(options)
-    const room = Math.max(1, model.contextWindow - budget.tokens - CONTEXT_MARGIN)
     const reservedMaxTokens = requested === undefined ? undefined : Math.min(requested, model.maxTokens)
+    const choice = selectTransport(config, model, Boolean(options.sessionId?.trim() && !options.purpose))
+    const circuitReason = choice.transport === 'websocket' ? this.inference.wsCircuitOpen(config) : undefined
+    const transport = circuitReason === undefined ? choice.transport : 'http'
+    const usesResponses = isResponsesApi(model.api)
+    const minRoom = usesResponses ? Math.min(RESPONSES_MIN_OUTPUT_TOKENS, model.maxTokens) : 1
+    // Keep upstream request protection and gateway error diagnostics anchored to the model's real catalog capacity.
+    const room = Math.max(minRoom, model.contextWindow - budget.tokens - CONTEXT_MARGIN)
     const maxTokens = Math.min(reservedMaxTokens ?? model.maxTokens, room)
-    if (title) {
-      if ((model.api === 'responses' || model.api === 'compatible-responses') && maxTokens < 16) {
-        throw new LlmError('OpenAI Responses needs a title output budget of at least 16 tokens', 'INVALID_REQUEST')
-      }
-      if (thinkingBudget !== undefined && maxTokens < thinkingBudget + TITLE_OUTPUT_RESERVE) {
-        throw new LlmError('Insufficient title output budget for mandatory thinking', 'INVALID_REQUEST')
-      }
+    if (usesResponses && maxTokens < RESPONSES_MIN_OUTPUT_TOKENS) {
+      throw new LlmError(
+        title ? 'OpenAI Responses needs a title output budget of at least 16 tokens'
+          : 'OpenAI Responses needs an output budget of at least 16 tokens',
+        'INVALID_REQUEST',
+      )
+    }
+    if (title && thinkingBudget !== undefined && maxTokens < thinkingBudget + TITLE_OUTPUT_RESERVE) {
+      throw new LlmError('Insufficient title output budget for mandatory thinking', 'INVALID_REQUEST')
     }
     const consumer = new AbortController()
     const upstream = options.signal === undefined
@@ -84,8 +97,23 @@ export class OpencodeGoRequestExecutor {
     using watchdog = idleWatchdog(upstream, config.streamIdleTimeoutMs, 'LLM_STREAM_IDLE_TIMEOUT')
     using preparation = deadline(watchdog.signal, config.requestPreparationTimeoutMs ?? DEFAULT_REQUEST_PREPARATION_TIMEOUT_MS, 'LLM_PREPARATION_TIMEOUT')
     const timing = this.options.onTiming ? new TransportTiming() : undefined
+    if (timing && circuitReason !== undefined) {
+      timing.wsCircuitOpen = true
+      timing.wsFallback = circuitReason
+    }
     let outcome = 'interrupted'
-    const delivery = { pending: false }
+    let timedOutOutcome = false
+    let outputStarted = false
+    const delivery = {
+      wsPending: false,
+      get outputStarted() { return outputStarted },
+      set outputStarted(value: boolean) {
+        if (value && !outputStarted) {
+          outputStarted = true
+          snapshot.onOutputStarted?.()
+        }
+      },
+    }
     let sendRejection: { error: unknown } | undefined
 
     try {
@@ -94,7 +122,6 @@ export class OpencodeGoRequestExecutor {
       )
       if (!apiKey) throw new LlmError('llm-opencode-go: no credential resolved for the route', 'MISSING_CREDENTIAL')
       snapshot.checkApiKey(apiKey)
-      const transport = initialTransport(config, model, Boolean(options.sessionId?.trim() && !options.purpose))
       const limits = this.imageLimits.forRequest(sessionId, model, transport)
       const imageRequest = imageContextForRequest(options.messages, model, this.processor, limits, this.options.imageAccess)
       const onReplayDegrade = this.options.onReplayDegrade === undefined ? undefined
@@ -109,7 +136,7 @@ export class OpencodeGoRequestExecutor {
         reservedMaxTokens,
         inputChars: budget.chars, signal: watchdog.signal,
       }
-      const fetch = this.transport.forProxy(config.proxyURL) ?? globalThis.fetch
+      const fetch = this.transport.forInference(model.baseURL, config.proxyURL)
       const beforeSend = (): void => {
         try { snapshot.beforeSend() } catch (error) {
           sendRejection = { error }
@@ -118,7 +145,9 @@ export class OpencodeGoRequestExecutor {
       }
       const events = this.inference.stream({
         timing, config, model, apiKey, credentialVersion: snapshot.credentialVersion,
-        context, delivery, effort, thinkingBudget, signal: watchdog.signal, beforeSend,
+        context,
+        budget: { contextWindow: model.contextWindow, reservedMaxTokens, estimatedContextTokens: budget.tokens },
+        delivery, effort, thinkingBudget, signal: watchdog.signal, beforeSend,
         transport,
         projectImages: imageRequest && (async (protocol, failure) => {
           const sent = imageRequest.sent
@@ -136,14 +165,12 @@ export class OpencodeGoRequestExecutor {
         temperature: options.temperature, stop: options.stop,
         fetch: (input, init) => {
           beforeSend()
-          if (timing) {
-            const body = init?.body
-            if (typeof body === 'string') timing.httpBytes = Buffer.byteLength(body)
-            else if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) timing.httpBytes = body.byteLength
-          }
-          timing?.mark('httpSend')
-          const response = fetch(input, init)
-          return timing ? response.then(value => { timing.mark('headers'); return value }) : response
+          if (!timing) return fetch(input, init)
+          timing.httpSend(init?.body)
+          return fetch(input, init).then(value => {
+            timing.headers(value.status)
+            return value
+          })
         },
       })
       const iterator = toStreamChunks(events, model.api, diagnostics)
@@ -161,8 +188,16 @@ export class OpencodeGoRequestExecutor {
             return
           }
           const chunk = result.value
+          if (timing && chunk.type === 'usage' && hasPositiveUsage(chunk.usage)) timing.positiveUsage = true
+          if (!outputStarted && chunk.type !== 'finish' && chunk.type !== 'usage' && hasGoOutput(chunk)) {
+            delivery.outputStarted = true
+          }
           if (chunk.type === 'text-delta' && chunk.text) timing?.mark('text')
           if (chunk.type === 'finish') {
+            if (outputStarted && chunk.reason.kind === 'error'
+              && (chunk.reason.failure.code === 'TRANSPORT' || chunk.reason.failure.code === 'TIMEOUT')) {
+              chunk.reason.failure = { ...chunk.reason.failure, code: 'STREAM_CLOSED' }
+            }
             const { kind } = chunk.reason
             outcome = kind === 'error' ? chunk.reason.failure.code : kind
             // A successful text-only retry tells us nothing about which images would fit.
@@ -181,14 +216,19 @@ export class OpencodeGoRequestExecutor {
         }
       }
     } catch (error: unknown) {
-      outcome = options.signal?.aborted ? 'aborted'
-        : timeoutOf(watchdog.signal, 'LLM_REQUEST_TIMEOUT') || timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT')
-          ? delivery.pending ? 'AMBIGUOUS_DELIVERY' : 'TIMEOUT'
-          : error instanceof LlmError ? error.code : 'error'
-      // TIMEOUT is retryable in DSH. A sent WebSocket turn may still be executing.
-      if (delivery.pending && (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT')
-        || timeoutOf(watchdog.signal, 'LLM_REQUEST_TIMEOUT'))) throw ambiguousDelivery()
-      if (timeoutOf(preparation.signal, 'LLM_PREPARATION_TIMEOUT')) {
+      const timedOut = timeoutOf(watchdog.signal, 'LLM_REQUEST_TIMEOUT') !== undefined
+        || timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined
+      const preparationTimedOut = timeoutOf(preparation.signal, 'LLM_PREPARATION_TIMEOUT') !== undefined
+      timedOutOutcome = timedOut || preparationTimedOut
+      outcome = timedOutOutcome
+        ? outputStarted ? 'STREAM_CLOSED' : delivery.wsPending ? 'AMBIGUOUS_DELIVERY' : 'TIMEOUT'
+        : options.signal?.aborted ? 'aborted'
+        : error instanceof LlmError ? error.code : 'error'
+      if (outputStarted && timedOut) {
+        throw new LlmError('OpenCode stream timed out after partial output', 'STREAM_CLOSED', { cause: error })
+      }
+      if (delivery.wsPending && timedOut) throw ambiguousDelivery()
+      if (preparationTimedOut) {
         throw new LlmError('opencode-go credential/image preparation timeout', 'TIMEOUT', { cause: error })
       }
       if (timeoutOf(watchdog.signal, 'LLM_REQUEST_TIMEOUT')) {
@@ -203,17 +243,8 @@ export class OpencodeGoRequestExecutor {
       throw sendRejection ? sendRejection.error : error
     } finally {
       if (timing) {
-        const marks = timing.marks
-        const ws = marks.connect !== undefined || timing.wsFrameBytes !== undefined
-        const transport = ws ? marks.httpSend === undefined ? 'websocket' : 'websocket→http'
-          : marks.httpSend === undefined ? 'unsent' : 'http'
-        observe(() => this.options.onTiming?.(JSON.stringify({
-          model: model.id, transport, reused: timing.wsFrameBytes !== undefined && marks.connect === undefined,
-          wsFrameBytes: timing.wsFrameBytes, wsSentBytes: timing.wsFrameBytes === undefined ? undefined : timing.wsSentBytes,
-          imageRecoveries: timing.imageRecoveries,
-          wsIncremental: timing.wsIncremental, wsCloseCode: timing.wsCloseCode, httpBytes: timing.httpBytes,
-          ms: { ...marks, total: timing.elapsed() }, outcome: options.signal?.aborted ? 'aborted' : outcome,
-        })))
+        const result = options.signal?.aborted && !timedOutOutcome ? 'aborted' : outcome
+        observe(() => this.options.onTiming?.(timing.record(model, config, choice, snapshot.accountAttempt, outputStarted, result)))
       }
     }
   }

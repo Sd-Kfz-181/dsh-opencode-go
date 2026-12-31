@@ -1,5 +1,5 @@
 import type { BackoffConfig, RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
-import type { GoAccount } from './accounts.ts'
+import type { AccountSettings, GoAccount } from './accounts.ts'
 
 export { validReleaseDate, type PriceMultiplier } from './pricing.ts'
 export * from './accounts.ts'
@@ -25,6 +25,14 @@ export const DEFAULT_REQUEST_PREPARATION_TIMEOUT_MS = 60_000
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30 * 60_000
 
+/**
+ * Reports whether a parsed URL carries a query or fragment, including an empty
+ * trailing `?` or `#` where WHATWG `URL.search` and `URL.hash` are `""`.
+ */
+export function hasQueryOrFragment(url: URL): boolean {
+  return url.href.includes('?') || url.href.includes('#')
+}
+
 export function assertProxyURL(raw: string | undefined): string {
   const value = raw?.trim() ?? ''
   if (!value) return ''
@@ -34,7 +42,7 @@ export function assertProxyURL(raw: string | undefined): string {
   if (!['http:', 'https:', 'socks5:'].includes(url.protocol)) {
     throw new Error('OpenCode Go: proxy address must use http://, https:// or socks5://')
   }
-  if (!url.hostname || url.port === '0' || (url.pathname !== '' && url.pathname !== '/') || url.search || url.hash) {
+  if (!url.hostname || url.port === '0' || (url.pathname !== '' && url.pathname !== '/') || hasQueryOrFragment(url)) {
     throw new Error('OpenCode Go: proxy address must contain a host and optional port, without a path, query or fragment')
   }
   try { decodeURIComponent(url.username); decodeURIComponent(url.password) }
@@ -54,7 +62,29 @@ export type UsagePillStyle = typeof USAGE_PILL_STYLES[number]
 
 export const DEFAULT_USAGE_PILL_STYLE: UsagePillStyle = 'badge'
 
+export const USAGE_PANEL_STYLES = ['precision', 'tonal', 'segmented'] as const
+
+export type UsagePanelStyle = typeof USAGE_PANEL_STYLES[number]
+
+export const DEFAULT_USAGE_PANEL_STYLE: UsagePanelStyle = 'precision'
+
+export function resolveUsagePanelStyle(value: unknown): UsagePanelStyle {
+  return USAGE_PANEL_STYLES.find(style => style === value) ?? DEFAULT_USAGE_PANEL_STYLE
+}
+
 export const DEFAULT_USAGE_PILL_BORDER = true
+
+export const USAGE_PILL_MONTHLY_BORDER_MODES = ['off', 'always', 'alert'] as const
+
+export type UsagePillMonthlyBorderMode = typeof USAGE_PILL_MONTHLY_BORDER_MODES[number]
+
+export const DEFAULT_USAGE_PILL_MONTHLY_BORDER: UsagePillMonthlyBorderMode = 'alert'
+
+export function resolveUsagePillMonthlyBorder(value: unknown): UsagePillMonthlyBorderMode {
+  return typeof value === 'string' && (USAGE_PILL_MONTHLY_BORDER_MODES as readonly string[]).includes(value)
+    ? value as UsagePillMonthlyBorderMode
+    : DEFAULT_USAGE_PILL_MONTHLY_BORDER
+}
 
 export const DEFAULT_SHOW_MODEL_MULTIPLIER = true
 
@@ -72,12 +102,6 @@ export function resolveSidebarQuotaStyle(value: unknown): SidebarQuotaStyle {
   return (SIDEBAR_QUOTA_STYLES as readonly string[]).includes(String(value))
     ? value as SidebarQuotaStyle : DEFAULT_SIDEBAR_QUOTA_STYLE
 }
-
-export const OPENCODE_GO_THEMES = ['native', 'classic'] as const
-
-export type OpencodeGoTheme = typeof OPENCODE_GO_THEMES[number]
-
-export const DEFAULT_OPENCODE_GO_THEME: OpencodeGoTheme = 'native'
 
 /**
  * Experimental wire-protocol override, limited to one model.
@@ -132,26 +156,53 @@ export type RetryMode = RetryPolicyConfig['mode']
 
 export const DEFAULT_RETRY_MODE: RetryMode = 'normal'
 
-export const DEFAULT_RETRY_MAX_RETRIES = 5
+// OpenCode's general session retry schedule. DSH owns the cancellable waits.
+export const DEFAULT_RETRY_MAX_RETRIES = 10
 
-export const DEFAULT_RETRY_INITIAL_DELAY_MS = 500
+export const DEFAULT_RETRY_INITIAL_DELAY_MS = 2_000
 
-export const DEFAULT_RETRY_MAX_DELAY_MS = 30_000
+export const DEFAULT_RETRY_MAX_DELAY_MS = 10_000
 
-const DEFAULT_RETRY_JITTER_RATIO = 0.1
+export const DEFAULT_RETRY_JITTER_RATIO = 0.2
 
-const DEFAULT_RETRYABLE_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'] as const
+export const STREAM_CLOSED_RETRY_CODE = 'STREAM_CLOSED'
+
+export const DEFAULT_RETRYABLE_CODES = [
+  'EMPTY_RESPONSE',
+  'INVALID_TOOL_ARGUMENTS',
+  'RATE_LIMIT',
+  'SERVER',
+  STREAM_CLOSED_RETRY_CODE,
+  'TIMEOUT',
+  'TRANSPORT',
+] as const
+
+export const DEFAULT_RETRY_STREAM_CLOSED = true
+
+// Older profiles can specify just a cap below 2s or just a start above 10s.
+// Adjust only the missing bound. Explicitly inverted bounds still fail validation.
+export function resolveGoBackoff(backoff: BackoffConfig = {}): Required<BackoffConfig> {
+  return {
+    ...backoff,
+    initialDelayMs: backoff.initialDelayMs ?? Math.min(DEFAULT_RETRY_INITIAL_DELAY_MS, backoff.maxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS),
+    maxDelayMs: backoff.maxDelayMs ?? Math.max(DEFAULT_RETRY_MAX_DELAY_MS, backoff.initialDelayMs ?? DEFAULT_RETRY_INITIAL_DELAY_MS),
+    jitterRatio: backoff.jitterRatio ?? DEFAULT_RETRY_JITTER_RATIO,
+  }
+}
 
 export function defaultGoRetryPolicy(): RetryPolicyConfig {
+  return resolveGoRetryPolicyInput()
+}
+
+export function resolveGoRetryPolicyInput(policy?: RetryPolicyConfig): RetryPolicyConfig {
+  const backoff = resolveGoBackoff(policy?.backoff)
+  if (policy?.mode === 'always') return { ...policy, backoff }
   return {
-    mode: DEFAULT_RETRY_MODE,
-    maxRetries: DEFAULT_RETRY_MAX_RETRIES,
-    retryableCodes: [...DEFAULT_RETRYABLE_CODES],
-    backoff: {
-      initialDelayMs: DEFAULT_RETRY_INITIAL_DELAY_MS,
-      maxDelayMs: DEFAULT_RETRY_MAX_DELAY_MS,
-      jitterRatio: DEFAULT_RETRY_JITTER_RATIO,
-    },
+    ...policy,
+    mode: policy?.mode ?? DEFAULT_RETRY_MODE,
+    maxRetries: policy?.maxRetries ?? DEFAULT_RETRY_MAX_RETRIES,
+    retryableCodes: policy?.retryableCodes ?? [...DEFAULT_RETRYABLE_CODES],
+    backoff,
   }
 }
 
@@ -175,9 +226,7 @@ export function resolveGoRetryFields(policy?: RetryPolicyConfig): ResolvedGoRetr
   return {
     mode,
     maxRetries,
-    initialDelayMs: policy?.backoff?.initialDelayMs ?? DEFAULT_RETRY_INITIAL_DELAY_MS,
-    maxDelayMs: policy?.backoff?.maxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS,
-    jitterRatio: policy?.backoff?.jitterRatio ?? DEFAULT_RETRY_JITTER_RATIO,
+    ...resolveGoBackoff(policy?.backoff),
     retryableCodes,
   }
 }
@@ -202,7 +251,7 @@ export function mergeGoRetryPolicy(
   }
 }
 
-export interface OpencodeGoConfig {
+export interface OpencodeGoConfig extends AccountSettings {
   enabled: boolean
   transport: 'http' | 'websocket'
   sidebarEntry: boolean
@@ -210,15 +259,20 @@ export interface OpencodeGoConfig {
   showSidebarQuota: boolean
   showComposerQuota: boolean
   showComposerUsage: boolean
+  sidebarQuotaModules: import('./quota-layout.ts').ModuleId[]
   sidebarQuotaStyle: SidebarQuotaStyle
   showModelMultiplier: boolean
   usagePillStyle: UsagePillStyle
+  usagePanelStyle: UsagePanelStyle
   usagePillBorder: boolean
-  appearanceTheme: OpencodeGoTheme
+  usagePillMonthlyBorder: UsagePillMonthlyBorderMode
   autoEnableNewModels?: boolean
   knownModelIds?: string[]
   deferredModelIds?: string[]
   modelVisibility?: Record<string, boolean>
+  modelDefaultEffort?: Record<string, string>
+  /** Per-model effective context window overrides. Missing entries inherit the catalog value. */
+  modelContextWindows?: Record<string, number>
   /**
    * Experimental opt-in routing: send the one supported model with the Responses
    * API even though its catalog row declares Chat Completions. Omitted entries

@@ -7,6 +7,8 @@ import { useAnalyticsReady } from '../usage/analytics-data.ts'
 import { cacheHitRateOf, historyMoney, historyNumber } from '../../shared/formatters.ts'
 import { dayText, formatDateTime } from '../format.ts'
 import { poolSummary } from '../settings/pool-summary.ts'
+import { useLoadModels } from '../settings/Section.tsx'
+import { AccountSelect } from '../AccountSelect.tsx'
 import type { PageViewProps } from './types.ts'
 
 function Kpi({ label, value, foot, title }: {
@@ -66,6 +68,7 @@ export function OverviewPage({ state, actions, locale, go }: PageViewProps): Rea
     }).finally(() => { if (!stopped) setReportLoading(false) })
     return () => { stopped = true; controller.abort() }
   }, [accountRef, analyticsReady, reportKey, canRead])
+  useLoadModels(state, actions.loadModels)
   const loadAccounts = useRef(actions.loadAccounts)
   loadAccounts.current = actions.loadAccounts
   useEffect(() => { loadAccounts.current() }, [])
@@ -80,10 +83,16 @@ export function OverviewPage({ state, actions, locale, go }: PageViewProps): Rea
   const usage = active?.enabled === false ? undefined : reading?.usage
   const usageUpdatedAt = reading?.updatedAt ?? 0
   const refreshQuota = () => actions.loadAccounts()
-  const usageNote = active?.enabled === false ? t('poolOff') : !usageStore || quota?.failure || active?.failed ? t('usageUnavailable') : t('usageLoading')
+  const usageNote = active?.enabled === false ? t('poolOff')
+    : !usageStore || quota?.failure || active?.failed || state.accounts.failure === 'read' ? t('usageUnavailable')
+      : t('usageLoading')
   const today = report?.totals
   const cacheRate = today === undefined ? 0 : cacheHitRateOf(today)
-  const reportNote = reportLoading ? t('overviewLoading') : reportFailed ? t('analyticsFailed') : t('overviewNoReport')
+  const showReportNote = report === null && active !== undefined && canRead && state.enabled
+  const reportNote = reportLoading ? t('overviewLoading')
+    : reportFailed ? t('analyticsFailed')
+      : readAnalytics !== undefined && !analyticsReady ? t('analyticsUnavailable')
+        : t('overviewNoReport')
   const modelEntries = state.models.status === 'ready' ? state.models.entries : undefined
   const enabledModels = modelEntries?.filter(model => isModelEnabled(model, state)).length ?? 0
   return <div>
@@ -104,24 +113,27 @@ export function OverviewPage({ state, actions, locale, go }: PageViewProps): Rea
         value={today === undefined ? '—' : historyMoney(today.costMicroCents, locale)}
         foot={today === undefined ? undefined : t('overviewSpendFoot')} />
     </section>
-    {report === null ? <p className={css.note} role={reportLoading ? 'status' : undefined}>{reportNote}</p> : null}
+    {showReportNote ? <p className={css.note} role={reportLoading ? 'status' : undefined}>{reportNote}</p> : null}
     <div className={css.mainGrid}>
       <section className={css.card}>
         <div className={css.cardHead}>
           <h2 className={css.cardTitle}>{t('poolPreview')}</h2>
           <div className={css.cardHeadActions}>
-            {accounts.length > 1 ? <select className={css.accountSelect}
-              aria-label={t('poolPreview')}
+            {accounts.length > 1 ? <AccountSelect
+              size="sm"
+              accounts={accounts}
               value={accountRef}
-              onChange={event => setPreview(event.target.value)}>
-              {accounts.map(entry => <option key={entry.id} value={entry.apiKeyEnv}>
-                {entry.name || t('accountDefault')}
-              </option>)}
-            </select> : null}
+              onChange={setPreview}
+              label={t('analyticsAccountShort')}
+              ariaLabel={t('poolPreview')}
+              defaultName={t('accountDefault')}
+              disabledLabel={t('poolOff')}
+            /> : null}
             <Button variant="outline" size="sm" onClick={() => { go('accounts') }}>{t('overviewManageAccounts')}</Button>
           </div>
         </div>
-        {active === undefined ? <div className={css.onboard} data-overview-onboarding="">
+        {accounts.length > 0 && !state.accounts.activeRef && !active ? <p className={css.note}>{t('singleMissing')}</p>
+          : active === undefined ? <div className={css.onboard} data-overview-onboarding="">
           <h3 className={css.onboardTitle}>{t('overviewOnboardTitle')}</h3>
           <p className={css.onboardSub}>{t('overviewOnboardSub')}</p>
           <ol className={css.onboardSteps}>
@@ -142,8 +154,10 @@ export function OverviewPage({ state, actions, locale, go }: PageViewProps): Rea
                 <span className={css.accountName} title={currentName}>{currentName}</span>
               </div>
               <span className={css.accountMeta}>
-                {pool.availability} · {t(active.configured === undefined ? 'usageLoading'
-                  : active.configured ? 'keyConfigured' : 'keyMissing')}
+                {pool.availability} · {t(active.configured === true ? 'keyConfigured'
+                  : active.configured === false ? 'keyMissing'
+                    : state.accounts.failure === 'read' || active.failed ? 'accountsStatusUnknown'
+                      : 'usageLoading')}
               </span>
             </div>
           </div>
@@ -156,7 +170,7 @@ export function OverviewPage({ state, actions, locale, go }: PageViewProps): Rea
                 <div className={css.quotaMeta}>
                   <span className={css.quotaName}>{t(`usage_${window}`)}</span>
                   <span className={css.quotaReset}>{resetCountdown(item.resetsAt, t)}</span>
-                  <span className={css.quotaPct}>{item.percent}%</span>
+                  <span className={css.quotaPct} data-level={level}>{item.percent}%</span>
                 </div>
                 <div className={css.bar} data-level={level} role="progressbar"
                   aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
@@ -190,8 +204,8 @@ export function OverviewPage({ state, actions, locale, go }: PageViewProps): Rea
           </div>
           <div className={css.switchRow}>
             <div className={css.switchText}>
-              <span className={css.switchTitle}>{t('enabledLabel')}</span>
-              <span className={css.switchHint}>{state.enabled ? t('enabledHint') : t('enabledOff')}</span>
+              <span className={css.serviceLabel}>{t('enabledLabel')}</span>
+              {!state.enabled ? <span className={css.switchHint}>{t('enabledOff')}</span> : null}
             </div>
             <Switch checked={state.enabled} label={t('enabledLabel')}
               disabled={!state.writable || state.saving || state.pickerSaving}
@@ -208,10 +222,6 @@ export function OverviewPage({ state, actions, locale, go }: PageViewProps): Rea
             <span className={css.statValue}>
               {modelEntries ? t('overviewWorkspaceModelsCount', { enabled: enabledModels, total: modelEntries.length }) : t('aboutNa')}
             </span>
-          </div>
-          <div className={css.statRow}>
-            <span className={css.statLabel}>{t('overviewWorkspaceTheme')}</span>
-            <span className={css.statValue}>{t(`appearanceTheme_${state.appliedAppearanceTheme}`)}</span>
           </div>
           <div className={css.statRow}>
             <span className={css.statLabel}>{t('usageDisplayLabel')}</span>

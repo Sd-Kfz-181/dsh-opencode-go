@@ -2,9 +2,20 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
-import { resolve, join } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, resolve, join } from 'node:path'
 import { writeFile, rm, mkdtemp, mkdir, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+
+function resolveDshBin(consumerRoot) {
+  if (process.platform !== 'win32') return { cli: resolve(consumerRoot, 'node_modules/.bin/dsh'), prefix: [] }
+  const require = createRequire(resolve(consumerRoot, 'package.json'))
+  const pkgPath = require.resolve('@deepseek-ai/dsh/package.json')
+  const pkg = require(pkgPath)
+  const rel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.dsh
+  assert.ok(typeof rel === 'string' && rel.length > 0, 'missing dsh bin entry in @deepseek-ai/dsh/package.json')
+  return { cli: process.execPath, prefix: [resolve(dirname(pkgPath), rel)] }
+}
 
 const consumer = process.argv[2]
 if (consumer === undefined || consumer.trim() === '') {
@@ -28,6 +39,11 @@ const server = createServer((request, response) => {
       return
     }
     requests.push(request.headers)
+    // Exercise DSH's real retry loop on a dropped SSE request before headers (#220).
+    if (requests.length === 1) {
+      request.socket.destroy()
+      return
+    }
     response.writeHead(200, { 'content-type': 'text/event-stream' })
     for (const event of [
       { choices: [{ delta: { role: 'assistant', content: 'standalone-ok' }, index: 0, finish_reason: null }] },
@@ -43,9 +59,20 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   await writeFile(patch, `- insert:\n    - id: opencode-go-smoke\n      name: dsh-opencode-go\n      config:\n        accounts:\n          - id: smoke\n            name: Smoke\n            apiKeyEnv: OPENCODE_GO_INSTALL_TEST_KEY\n        baseURL: http://127.0.0.1:${server.address().port}\n- id: agent-default-model\n  config:\n    provider: dsh-opencode-go\n    model: deepseek-v4.1-flash\n- id: session-title-llm\n  disabled: true\n`)
-  child = spawn(resolve(root, 'node_modules/.bin/dsh'), ['--profile', 'headless', '--patch', patch, 'Say standalone-ok'], {
+  const { cli, prefix } = resolveDshBin(root)
+  child = spawn(cli, [...prefix, '--profile', 'headless', '--patch', patch, 'Say standalone-ok'], {
     cwd: root,
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, DSH_HOME: join(scratch, 'home'), OPENCODE_GO_INSTALL_TEST_KEY: 'fixture-key' },
+    env: {
+      PATH: process.env.PATH,
+      ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
+      ...(process.env.USERPROFILE ? { USERPROFILE: process.env.USERPROFILE } : {}),
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      ...(process.env.ComSpec ? { ComSpec: process.env.ComSpec } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
+      DSH_HOME: join(scratch, 'home'),
+      OPENCODE_GO_INSTALL_TEST_KEY: 'fixture-key',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let stdout = '', stderr = ''
@@ -56,9 +83,10 @@ try {
     const [code] = await once(child, 'exit')
     assert.equal(code, 0, stderr)
     assert.match(stdout, /standalone-ok/)
-    assert.ok(requests.length > 0)
+    assert.equal(requests.length, 2)
+    assert.equal(requests[0]['x-opencode-session'], requests[1]['x-opencode-session'])
     assert.ok(requests.every(headers => headers['x-opencode-session']?.length > 0))
-    console.log('PASS: official dsh headless profile completes a task through the installed OpenCode Go plugin')
+    console.log('PASS: official dsh headless profile recovers a dropped Go request in the same session')
   } finally { clearTimeout(timeout) }
 } finally {
   if (child && child.exitCode === null && child.signalCode === null) {

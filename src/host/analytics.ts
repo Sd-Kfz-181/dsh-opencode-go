@@ -1,16 +1,16 @@
-import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import { RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import {
-  ANALYTICS_TOTAL_FIELDS, parseAnalyticsQuery, PROFILE_ENTRY_ID, validReleaseDate,
+  ANALYTICS_TOTAL_FIELDS, parseAnalyticsQuery, validReleaseDate,
   type AnalyticsQuery, type AnalyticsRange, type AnalyticsTotals, type AnalyticsReport,
   type AnalyticsFailureReason,
 } from '../shared/contracts.ts'
 import {
-  accountKey, accountNetwork, accountTransport, InvalidAccountProxy, sameNetwork, temporaryStatus,
-  type AccountConnection, type AccountNetwork,
+  AccountIdentityRegistry, accountNetwork, accountTransport, InvalidAccountProxy, sameNetwork, temporaryStatus,
+  type AccountConnection, type AccountIdentity, type AccountNetwork,
 } from './account-access.ts'
+import { requireHostOwner } from './rpc-auth.ts'
 import { type ProxyTransport, readBoundedBody, readUsageError, transportFailure, waitWithSignal } from './transport.ts'
 
 export const ANALYTICS_MAX_BYTES = 16 * 1024 * 1024
@@ -31,12 +31,6 @@ export interface AnalyticsOptions extends AccountConnection {
 
 type BigTotals = Record<keyof AnalyticsTotals, bigint>
 interface HistoryRow { day: string; provider: string; model: string; totals: BigTotals }
-interface Identity extends AccountNetwork {
-  accountRef: string
-  key: string
-  source: string
-  controller: AbortController
-}
 interface Dataset { rows: HistoryRow[]; generatedAt: number; day: string; source: string }
 interface Pending { promise: Promise<Dataset>; day: string; shared: boolean }
 
@@ -161,23 +155,48 @@ function aggregate(data: Dataset, query: AnalyticsQuery): AnalyticsReport {
 }
 
 export class GoAnalyticsService extends TypertRemoteService {
-  private readonly identities = new Map<string, Identity>()
   private readonly cache = new Map<string, Dataset>()
   private readonly pending = new Map<string, Pending>()
+  private readonly identities: AccountIdentityRegistry
   private readonly transport: ProxyTransport
 
   constructor(ctx: Context, private readonly options: AnalyticsOptions) {
     super(ctx, 'opencodeGoAnalytics')
     this.transport = accountTransport(ctx, options.transport)
-    ctx.on('credentials/reference-updated', ref => this.forget(ref))
-    ctx.on('loader/volatile-update', () => this.invalidateChanged())
-    ctx.on('settings/document-updated', ns => { if (ns === PROFILE_ENTRY_ID) this.invalidateChanged() })
-    ctx.effect(() => () => {
-      for (const ref of this.identities.keys()) this.forget(ref)
+    this.identities = new AccountIdentityRegistry(ctx, {
+      accountRefs: options.accountRefs,
+      network: () => this.network(),
+      resolveApiKey: ref => options.resolveApiKey(ref!),
+      cancelled: source => this.cancelled(source),
+      missingCredential: missing => this.failure(missing ? 'missing-credential' : 'credential-unavailable',
+        missing ? 'The selected OpenCode account has no API key' : 'Could not resolve the selected OpenCode account API key', !missing, undefined, false),
+      beforeResolve: ref => {
+        if (!ref || !options.accountRefs().includes(ref)) {
+          throw this.failure('unknown-account', 'The selected OpenCode account no longer exists', false)
+        }
+      },
+      verifyAfterResolve: (ref, network) => {
+        this.assertCurrentNetwork(network)
+        if (!ref || !options.accountRefs().includes(ref)) {
+          throw this.failure('unknown-account', 'The selected OpenCode account no longer exists', false)
+        }
+      },
+      onForget: identity => {
+        for (const period of ['7d', '30d', '90d']) {
+          const key = identity.source + ':' + period
+          this.cache.delete(key)
+          this.pending.delete(key)
+        }
+      },
+      onDispose: () => {
+        this.cache.clear()
+        this.pending.clear()
+      },
     })
   }
 
   async read(raw: AnalyticsQuery, signal?: AbortSignal): Promise<AnalyticsReport> {
+    requireHostOwner(this.ctx, 'OpenCode Go analytics access requires the host owner', { allowInProcess: true })
     let query: AnalyticsQuery
     try { query = parseAnalyticsQuery(raw) }
     catch { throw this.failure('invalid-query', 'Invalid official usage history query', false) }
@@ -190,31 +209,10 @@ export class GoAnalyticsService extends TypertRemoteService {
     })
   }
 
-  private cancelled(source: string): RemoteError {
+  private cancelled(source?: string): RemoteError {
     return this.failure('network',
       'The official usage history request was superseded by an account, credential or connection change; retry it',
       true, source, false)
-  }
-
-  private forget(ref: string, expected?: Identity): void {
-    const identity = this.identities.get(ref)
-    if (!identity || (expected !== undefined && identity !== expected)) return
-    this.identities.delete(ref)
-    identity.controller.abort(this.cancelled(identity.source))
-    for (const period of ['7d', '30d', '90d']) {
-      const key = identity.source + ':' + period
-      this.cache.delete(key)
-      this.pending.delete(key)
-    }
-  }
-
-  private invalidateChanged(): void {
-    const refs = this.options.accountRefs()
-    let current
-    try { current = this.network() } catch { /* An invalid endpoint also cancels old requests. */ }
-    for (const [ref, identity] of this.identities) {
-      if (!refs.includes(ref) || !sameNetwork(current, identity)) this.forget(ref)
-    }
   }
 
   private network(): AccountNetwork {
@@ -233,42 +231,8 @@ export class GoAnalyticsService extends TypertRemoteService {
     }
   }
 
-  private async identity(query: AnalyticsQuery, signal?: AbortSignal): Promise<Identity> {
-    signal?.throwIfAborted()
-    this.invalidateChanged()
-    if (!this.options.accountRefs().includes(query.accountRef)) throw this.failure('unknown-account', 'The selected OpenCode account no longer exists', false)
-    const network = this.network()
-    const previous = this.identities.get(query.accountRef)
-    const credential = await accountKey(() => this.options.resolveApiKey(query.accountRef), signal)
-    signal?.throwIfAborted()
-    if ('missing' in credential) {
-      if (previous) this.forget(query.accountRef, previous)
-      const { missing } = credential
-      throw this.failure(missing ? 'missing-credential' : 'credential-unavailable',
-        missing ? 'The selected OpenCode account has no API key' : 'Could not resolve the selected OpenCode account API key', !missing, undefined, false)
-    }
-    try { this.assertCurrentNetwork(network) }
-    catch (error) {
-      this.invalidateChanged()
-      if (previous) this.forget(query.accountRef, previous)
-      throw error
-    }
-    if (!this.options.accountRefs().includes(query.accountRef)) {
-      this.invalidateChanged()
-      throw this.failure('unknown-account', 'The selected OpenCode account no longer exists', false)
-    }
-    const { key } = credential
-    let identity = this.identities.get(query.accountRef)
-    if (identity?.key !== key || !sameNetwork(identity, network)) {
-      if (identity) this.forget(query.accountRef, identity)
-      identity = { accountRef: query.accountRef, ...network, key, source: randomUUID(), controller: new AbortController() }
-      this.identities.set(query.accountRef, identity)
-    }
-    return identity
-  }
-
   private async dataset(query: AnalyticsQuery, signal?: AbortSignal): Promise<Dataset> {
-    const identity = await this.identity(query, signal)
+    const identity = await this.identities.resolve(query.accountRef, signal)
     signal?.throwIfAborted()
     const now = this.options.now?.() ?? Date.now()
     const period = query.range === 'today' ? '7d' : query.range
@@ -291,11 +255,14 @@ export class GoAnalyticsService extends TypertRemoteService {
     const controller = new AbortController()
     const request = AbortSignal.any([controller.signal, identity.controller.signal])
     const promise = this.fetchDataset(identity, period, now, request).then(data => {
-      if (this.pending.get(key)?.promise === promise) this.cache.set(key, data)
+      if (!this.identities.disposed && !identity.controller.signal.aborted && this.pending.get(key)?.promise === promise) {
+        this.cache.set(key, data)
+      }
       return data
     }).finally(() => {
       if (this.pending.get(key)?.promise === promise) this.pending.delete(key)
     })
+    void promise.catch(() => {})
     const task = { promise, day, shared: false }
     this.pending.set(key, task)
     try {
@@ -308,7 +275,7 @@ export class GoAnalyticsService extends TypertRemoteService {
     }
   }
 
-  private async fetchDataset(identity: Identity, period: Exclude<AnalyticsRange, 'today'>, now: number, caller: AbortSignal): Promise<Dataset> {
+  private async fetchDataset(identity: AccountIdentity, period: Exclude<AnalyticsRange, 'today'>, now: number, caller: AbortSignal): Promise<Dataset> {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
     const url = CONSOLE_ORIGIN + '/console/api/v2/usage/export?range=' + period
     const fetcher = this.options.fetch ?? this.transport.forProxy(identity.proxyURL) ?? globalThis.fetch
@@ -316,7 +283,7 @@ export class GoAnalyticsService extends TypertRemoteService {
     try {
       response = await waitWithSignal(async () => {
         this.assertCurrentNetwork(identity)
-        if (!this.options.accountRefs().includes(identity.accountRef)) {
+        if (!this.options.accountRefs().includes(identity.ref)) {
           throw this.failure('unknown-account', 'The selected OpenCode account no longer exists', false)
         }
         const result = await fetcher(url, {
@@ -344,6 +311,7 @@ export class GoAnalyticsService extends TypertRemoteService {
       const csv = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
       const rows = parseCsv(csv)
       signal.throwIfAborted()
+      if (this.identities.disposed) throw this.cancelled(identity.source)
       return { rows, generatedAt: now, day: utcDay(now), source: identity.source }
     } catch (error) {
       caller.throwIfAborted()

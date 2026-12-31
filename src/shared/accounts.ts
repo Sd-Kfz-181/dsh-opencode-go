@@ -15,16 +15,50 @@ export const DEFAULT_ACCOUNT_REF = 'OPENCODE_API_KEY'
 
 export const ACCOUNT_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 
+// Matches @deepseek-ai/dsh-credentials normalizeApiKey without pulling host packages into client bundles.
+const LEGAL_API_KEY = /^[\x21-\x7E]+$/
+
+export function isValidAccountApiKey(raw: string): boolean {
+  const value = raw.trim()
+  return value.length > 0 && LEGAL_API_KEY.test(value)
+}
+
+export function ownsAccountCredential(account: GoAccount): boolean {
+  return /^[a-f0-9]{32}$/.test(account.id) && account.apiKeyEnv === ACCOUNT_REF_PREFIX + account.id.toUpperCase()
+}
+
+export type AccountMode = 'single' | 'smart'
+
 export interface AccountSettings {
+  accountMode?: AccountMode
+  singleAccountId?: string
   apiKeyEnv?: string
   accounts?: readonly GoAccount[]
 }
 
+// Profiles created before routing modes keep their pool. Persist the chosen
+// mode when the first account is added so later additions cannot change it.
+export function accountModeOf(settings: AccountSettings): AccountMode {
+  return settings.accountMode ?? (settings.accounts?.length ? 'smart' : 'single')
+}
+
+// Pool membership is remembered independently of the global selection.
+export function visibleAccounts(settings: AccountSettings): readonly GoAccount[] {
+  const accounts = accountsOf(settings)
+  return accountModeOf(settings) === 'single'
+    ? accounts.map(account => account.enabled === false ? { ...account, enabled: true } : account)
+    : accounts
+}
+
 export function enabledAccounts(settings: AccountSettings): readonly GoAccount[] {
+  if (accountModeOf(settings) === 'single') {
+    return visibleAccounts(settings).filter(account => account.id === settings.singleAccountId)
+  }
   return accountsOf(settings).filter(account => account.enabled !== false)
 }
 
 export function previewRefOf(settings: AccountSettings): string {
+  if (accountModeOf(settings) === 'single' && settings.accounts?.length) return enabledAccounts(settings)[0]?.apiKeyEnv ?? ''
   const ref = accountRefOf(settings)
   const enabled = enabledAccounts(settings)
   return enabled.some(account => account.apiKeyEnv === ref) ? ref : enabled[0]?.apiKeyEnv ?? ref
@@ -80,6 +114,8 @@ export const parseRef = (value: unknown): string => {
 }
 
 export type AccountCommand =
+  | { kind: 'set-account-mode'; mode: AccountMode }
+  | { kind: 'select-single-account'; ref: string }
   | { kind: 'add'; id: string; name: string; key: string }
   | { kind: 'set-account-enabled'; ref: string; value: boolean }
   | { kind: 'remove'; ref: string }
@@ -90,6 +126,7 @@ export function parseAccountCommand(value: unknown): AccountCommand {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid account command')
   const row = value as Record<string, unknown>
   const fields: Record<string, string[]> = {
+    'set-account-mode': ['kind', 'mode'], 'select-single-account': ['kind', 'ref'],
     add: ['kind', 'id', 'name', 'key'], remove: ['kind', 'ref'],
     'set-account-enabled': ['kind', 'ref', 'value'],
     rename: ['kind', 'ref', 'name'], 'replace-key': ['kind', 'ref', 'key'],
@@ -97,9 +134,13 @@ export function parseAccountCommand(value: unknown): AccountCommand {
   if (typeof row.kind !== 'string' || !Object.hasOwn(fields, row.kind)
     || Object.keys(row).some(key => !fields[row.kind as string]!.includes(key))
     || fields[row.kind]!.some(key => !Object.hasOwn(row, key))) throw new Error('Invalid account command')
+  if ('mode' in row && row.mode !== 'single' && row.mode !== 'smart') throw new Error('Invalid account mode')
   if ('ref' in row && (typeof row.ref !== 'string' || !ACCOUNT_REF_PATTERN.test(row.ref))) throw new Error('Invalid account reference')
   if ('name' in row && (typeof row.name !== 'string' || !row.name.trim() || row.name.trim().length > 80)) throw new Error('Invalid account name')
-  if ('key' in row && (typeof row.key !== 'string' || !row.key.trim())) throw new Error('Missing account credential')
+  if ('key' in row) {
+    if (typeof row.key !== 'string' || !row.key.trim()) throw new Error('Missing account credential')
+    if (!LEGAL_API_KEY.test(row.key.trim())) throw new Error('Invalid account credential')
+  }
   if (row.kind === 'add' && (typeof row.id !== 'string' || !/^[a-f0-9]{32}$/.test(row.id))) throw new Error('Invalid account operation ID')
   if (fields[row.kind]!.includes('value') && typeof row.value !== 'boolean') throw new Error('Invalid account enabled flag')
   return { ...row } as AccountCommand
@@ -161,7 +202,6 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     opencodeGoAccounts: {
       execute(command: AccountCommand): Promise<RemoteResult<SettingsWriteResult>>
       readPool(): Promise<RemoteResult<AccountPoolStatus>>
-      readSession(sessionId: string): Promise<RemoteResult<GoSessionAccount>>
       followSession(sessionId: string, signal?: AbortSignal): RemoteStreamHandle<GoSessionAccount, never>
       selectSession(sessionId: string, ref: string): Promise<RemoteResult<GoSessionAccount>>
     }
@@ -170,6 +210,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
 
 export interface GoSessionAccount {
   ref: string
+  paused?: true
   notice?: GoAccountSwitch
 }
 
@@ -180,7 +221,9 @@ export function parseSessionId(value: unknown): string {
 
 export function parseSessionAccount(value: unknown): GoSessionAccount {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid session account')
-  const { ref, notice } = value as Record<string, unknown>
+  const { ref, notice, paused } = value as Record<string, unknown>
+  if (paused === true && ref === '' && notice === undefined) return { ref, paused }
+  if (paused !== undefined) throw new Error('Invalid paused session')
   return { ref: parseRef(ref), ...(notice === undefined ? {} : { notice: parseAccountSwitch(notice) }) }
 }
 

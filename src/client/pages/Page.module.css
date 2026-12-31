@@ -103,10 +103,10 @@
 
 .head {
   display: flex;
+  flex: none;
   align-items: flex-start;
   justify-content: space-between;
   gap: 18px;
-  margin-bottom: 16px;
 }
 
 .page button, .page input, .page select, .page textarea { font-family: var(--go-font); }
@@ -123,7 +123,6 @@
   border-radius: var(--go-radius-card);
   background: color-mix(in srgb, var(--go-accent) 12%, var(--go-surface));
   color: var(--go-accent);
-  box-shadow: var(--go-tile-shadow);
 }
 .headMain { min-width: 0; display: flex; flex-direction: column; }
 
@@ -136,8 +135,6 @@
   letter-spacing: var(--go-display-tracking);
   color: var(--go-text);
 }
-
-.sub { margin: 4px 0 0; color: var(--go-muted-soft); font-size: var(--go-fs-xs); line-height: 1.5; }
 
 .headActions { display: flex; align-items: center; gap: 8px; flex: none; padding-top: 4px; }
 

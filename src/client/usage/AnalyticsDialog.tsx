@@ -1,5 +1,5 @@
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { ANALYTICS_RANGES, DEFAULT_OPENCODE_GO_THEME, type AnalyticsRange } from '../../shared/contracts.ts'
+import { ANALYTICS_RANGES, type AnalyticsRange } from '../../shared/contracts.ts'
 import { formatDateTime } from '../format.ts'
 import { GoRowIcon } from '../GoMark.tsx'
 import { themeStyle } from '../theme/tokens.ts'
@@ -8,6 +8,7 @@ import type { en } from '../i18n/index.ts'
 import css from './AnalyticsDialog.module.css'
 import { type AnalyticsDashboardDataProps, useAnalyticsData, errorText } from './analytics-data.ts'
 import { AnalyticsIcon } from './AnalyticsIcons.tsx'
+import { AccountSelect } from '../AccountSelect.tsx'
 import { OverviewBand, QuotaPanel } from './AnalyticsSummary.tsx'
 import { AnalyticsTrend } from './AnalyticsTrend.tsx'
 import { AnalyticsModels } from './AnalyticsModels.tsx'
@@ -40,8 +41,8 @@ export function AnalyticsDialog(props: AnalyticsDialogProps) {
 }
 
 export function AnalyticsDashboard(props: AnalyticsDashboardProps) {
-  const { accounts, onClose, t, getLocale, theme = DEFAULT_OPENCODE_GO_THEME, variant = 'dialog' } = props
-  const tokens = useGoThemeTokens(theme)
+  const { accounts, onClose, t, getLocale, variant = 'dialog' } = props
+  const tokens = useGoThemeTokens()
   const locale = getLocale?.()
   const {
     accountRef,
@@ -95,27 +96,16 @@ export function AnalyticsDashboard(props: AnalyticsDashboardProps) {
 
       <div className={css.toolbar}>
         <div className={css.toolbarLeft}>
-          <label className={css.accountSelect}>
-            <span className={css.accountLabel}>{t('analyticsAccountShort')}</span>
-            <span className={css.accountSep} aria-hidden="true" />
-            <select
-              aria-label={t('analyticsAccount')}
-              value={accountRef}
-              onChange={event => {
-                setSelected(event.target.value)
-              }}
-              disabled={!accounts.length}
-            >
-              {accounts.map(a => (
-                <option key={a.apiKeyEnv} value={a.apiKeyEnv}>
-                  {a.enabled === false ? `${a.name || t('accountDefault')} (${t('poolOff')})` : (a.name || t('accountDefault'))}
-                </option>
-              ))}
-            </select>
-            <span className={css.accountChevron} aria-hidden="true">
-              <AnalyticsIcon name="chevronDown" />
-            </span>
-          </label>
+          <AccountSelect
+            size="md"
+            accounts={accounts}
+            value={accountRef}
+            onChange={setSelected}
+            label={t('analyticsAccountShort')}
+            ariaLabel={t('analyticsAccount')}
+            defaultName={t('accountDefault')}
+            disabledLabel={t('poolOff')}
+          />
           <div className={css.statusStamp} aria-live="polite">
             {statusText ? <span>{statusText}</span> : null}
             {loading && report ? <span>{t('analyticsRefreshing')}</span> : null}

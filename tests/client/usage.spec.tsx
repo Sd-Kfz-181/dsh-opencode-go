@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { flushSync } from 'react-dom'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
-import type { GoUsage, AnalyticsQuery, GoSessionAccount, OpencodeGoTheme } from '../../src/shared/contracts.ts'
+import type { GoUsage, AnalyticsQuery, GoSessionAccount } from '../../src/shared/contracts.ts'
 import { createSharedUsageStore } from '../../src/client/usage/usage-store.ts'
 import { UsagePill } from '../../src/client/usage/UsagePill.tsx'
 import { nextPeriod } from '../../src/client/usage/SidebarQuotaCard.tsx'
@@ -297,10 +297,14 @@ describe("conversation usage", () => {
         readAnalytics={readAnalytics} t={t} getLocale={() => 'en'} />)
     })
     expect(readAnalytics).not.toHaveBeenCalled()
+    const stage = within(sidebarQuota()).getByRole('tabpanel')
+    expect(stage.hasAttribute('data-pool')).toBe(false)
     await act(async () => {
       fireEvent.click(within(sidebarQuota()).getByRole('tab', { name: en.sidebarQuotaTabTrend }))
       await vi.advanceTimersByTimeAsync(0)
     })
+    expect(within(sidebarQuota()).getByRole('tabpanel')).toBe(stage)
+    expect(stage.hasAttribute('data-pool')).toBe(false)
     expect(readAnalytics).toHaveBeenCalledWith({ accountRef: 'ACCOUNT_A', range: '7d', includeDays: true }, expect.any(AbortSignal))
     expect(within(sidebarQuota()).getByText(en.sidebarQuotaTrendToday, { exact: false })).toBeTruthy()
   })
@@ -352,6 +356,44 @@ describe("conversation usage", () => {
     expect(nextPeriod({ ...old, reset: '2026-10-01' }, 'a', next, now).start).toBeUndefined()
   })
 
+  it.each(['segmented', 'gauge', 'compact'] as const)('shows quota alone with no empty sections in %s', async sidebarQuotaStyle => {
+    const accounts = twoAccounts.map(row => ({ ...row, enabled: true }))
+    const host = usageSettings({ showSidebarQuota: true, sidebarQuotaStyle, accounts, apiKeyEnv: 'ACCOUNT_A',
+      sidebarQuotaModules: ['quota', 'tabs', 'content'] })
+    const readPool = vi.fn()
+    const readAnalytics = vi.fn()
+    await act(async () => {
+      render(<SidebarQuota wide settings={host.form} usageStore={createSharedUsageStore({ readAccount: async () => usage, readActive: vi.fn() })}
+        readAnalytics={readAnalytics} readPool={readPool} t={t} />)
+    })
+    const card = sidebarQuota()
+    expect(card.querySelector('[data-auto="quota"]')).toBeTruthy()
+    expect(within(card).getAllByRole('progressbar')).toHaveLength(3)
+    expect(card.querySelector('button, [role="tablist"]')).toBeNull()
+    expect(card.textContent).not.toContain(en.sidebarQuotaForecastTitle)
+    expect(readPool).not.toHaveBeenCalled()
+    expect(readAnalytics).not.toHaveBeenCalled()
+  })
+
+  it('orders custom actions and falls back to settings when the console is unavailable', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A',
+      sidebarQuotaModules: ['console', 'refresh', 'quota', 'tabs', 'forecast', 'content'] })
+    const openConsole = vi.fn(() => false)
+    const openSettings = vi.fn(async () => true)
+    await act(async () => {
+      render(<SidebarQuota wide settings={host.form} openConsole={openConsole} openSettings={openSettings}
+        usageStore={createSharedUsageStore({ readAccount: async () => usage, readActive: vi.fn() })} t={t} />)
+    })
+    const card = sidebarQuota()
+    const buttons = within(card).getAllByRole('button')
+    expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual([en.editor_console, en.usageRefresh])
+    expect(card.textContent!.indexOf(en.sidebarQuotaForecastTitle)).toBeGreaterThanOrEqual(0)
+    expect(card.textContent!.indexOf(en.sidebarQuotaForecastTitle)).toBeLessThan(card.textContent!.indexOf(en.usage_rolling))
+    await act(async () => fireEvent.click(buttons[0]))
+    expect(openConsole).toHaveBeenCalledOnce()
+    expect(openSettings).toHaveBeenCalledOnce()
+  })
+
   it.each(['segmented', 'gauge', 'compact'] as const)('renders the selected sidebar quota layout %s with a fixed stage tabpanel', async sidebarQuotaStyle => {
     const accounts = twoAccounts.map(row => ({ ...row, enabled: true }))
     const host = usageSettings({ showSidebarQuota: true, sidebarQuotaStyle, accounts, apiKeyEnv: 'ACCOUNT_A' })
@@ -374,8 +416,16 @@ describe("conversation usage", () => {
       expect(within(sidebarQuota()).getAllByRole('tab')).toHaveLength(2)
       expect(sidebarQuota().querySelector(`.${sidebar.poolCompact}`)).toBeTruthy()
       expect(within(sidebarQuota()).getByText(en.poolUsedShort)).toBeTruthy()
+      const labels = sidebarQuota().querySelectorAll(`.${sidebar.poolCompactItem} small`)
+      expect(Array.from(labels, element => element.textContent)).toEqual([en.usageRollingShort, en.usageWeekShort, en.usageMonthShort])
     } else {
       expect(sidebarQuota().querySelector(`.${sidebar.poolCard}`)).toBeTruthy()
+    }
+    for (const name of [en.sidebarQuotaTabTrend, en.sidebarQuotaTabQuota]) {
+      expect(stage.hasAttribute('data-pool')).toBe(true)
+      await act(async () => { fireEvent.click(within(sidebarQuota()).getByRole('tab', { name })) })
+      expect(within(sidebarQuota()).getByRole('tabpanel')).toBe(stage)
+      expect(stage.getAttribute('data-quota-stage')).toBe(sidebarQuotaStyle)
     }
   })
 
@@ -563,6 +613,55 @@ describe("conversation usage", () => {
     expect(readAccountUsage).toHaveBeenCalledTimes(calls)
   })
 
+  it('calls describeCredentials only for the renderable sidebar instance when docked and overlay are both mounted', async () => {
+    const storage = new Map<string, string>()
+    const placement = createSidebarQuotaPlacement({
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => { storage.set(key, value) },
+    })
+    placement.setOverlayReady(true)
+    const host = usageSettings({ showSidebarQuota: true, accounts: [twoAccounts[0]!], apiKeyEnv: 'ACCOUNT_A' })
+    const describeCredentials = vi.fn(async () => ({ ACCOUNT_A: { configured: true } }))
+    const props = {
+      settings: host.form,
+      usageStore: testUsageStore(vi.fn(), vi.fn(async () => ({ ...usage, source: 'ACCOUNT_A' }))),
+      describeCredentials,
+      t,
+    }
+    await act(async () => {
+      render(<>
+        <SidebarQuota {...props} placement={placement} wide />
+        <SidebarQuotaOverlay {...props} placement={placement} />
+      </>)
+    })
+    expect(describeCredentials).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves the active trend tab when switching conversations', async () => {
+    const host = usageSettings({ showSidebarQuota: true, sidebarQuotaStyle: 'segmented', accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' })
+    const activeConversation = createSnapshotStore<{ id: string; account?: GoSessionAccount } | undefined>({
+      id: 'session-1',
+      account: { ref: 'ACCOUNT_A' },
+    })
+    const readAnalytics = vi.fn(async (query: AnalyticsQuery) => createAnalyticsReport(query))
+    await act(async () => {
+      render(<SidebarQuota wide settings={host.form} activeConversation={activeConversation}
+        usageStore={testUsageStore(vi.fn(), vi.fn(async ref => ({ ...usage, source: ref })))}
+        readAnalytics={readAnalytics} t={t} getLocale={() => 'en'} />)
+    })
+    await act(async () => {
+      fireEvent.click(within(sidebarQuota()).getByRole('tab', { name: en.sidebarQuotaTabTrend }))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(within(sidebarQuota()).getByRole('tab', { name: en.sidebarQuotaTabTrend }).getAttribute('aria-selected')).toBe('true')
+    await act(async () => {
+      activeConversation.set({ id: 'session-2', account: { ref: 'ACCOUNT_B' } })
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(within(sidebarQuota()).getByRole('tab', { name: en.sidebarQuotaTabTrend }).getAttribute('aria-selected')).toBe('true')
+    expect(readAnalytics).toHaveBeenLastCalledWith({ accountRef: 'ACCOUNT_B', range: '7d', includeDays: true }, expect.any(AbortSignal))
+  })
+
   it('drags directly by the header, excludes controls and body, supports arrow keys and cancels cleanly', async () => {
     const storage = new Map<string, string>()
     const placement = createSidebarQuotaPlacement({
@@ -585,7 +684,7 @@ describe("conversation usage", () => {
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect)
     fireEvent.click(screen.getByRole('button', { name: en.sidebarQuotaFloat }))
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-    const title = screen.getByText('OpenCode Go', { selector: 'strong' })
+    const title = screen.getByTitle(en.usageTitle)
     const header = title.closest<HTMLElement>(`.${sidebar.sidebarHead}`)!
     const refreshButton = screen.getByRole('button', { name: en.usageRefresh })
     const progressRow = screen.getByText(en.usage_rolling)
@@ -628,6 +727,8 @@ describe("conversation usage", () => {
       expect(placement.getSnapshot()).toMatchObject({ mode: 'floating', x: 92, y: 62 })
 
       header.focus()
+      expect(fireEvent.keyDown(header, { key: 'ArrowRight', altKey: true })).toBe(true)
+      expect(placement.getSnapshot()).toMatchObject({ x: 92, y: 62 })
       fireEvent.keyDown(header, { key: 'ArrowRight' })
       expect(placement.getSnapshot()).toMatchObject({ x: 108, y: 62 })
       fireEvent.keyDown(header, { key: 'ArrowDown', shiftKey: true })
@@ -636,6 +737,118 @@ describe("conversation usage", () => {
       prototype.setPointerCapture = previousCapture
       prototype.releasePointerCapture = previousRelease
     }
+  })
+
+  it('keeps a way to dock a floating card with every toolbar module hidden', async () => {
+    const placement = createSidebarQuotaPlacement({ getItem: () => null, setItem: () => {} })
+    placement.setOverlayReady(true)
+    placement.setMode('floating', { x: 40, y: 50 })
+    const host = usageSettings({ showSidebarQuota: true, accounts: [twoAccounts[0]!], apiKeyEnv: 'ACCOUNT_A',
+      sidebarQuotaModules: ['quota', 'tabs', 'content'] })
+    const read = vi.fn(async () => usage)
+    const props = { settings: host.form, usageStore: testUsageStore(read, read), placement, t }
+    await act(async () => {
+      render(<><SidebarQuota {...props} wide /><SidebarQuotaOverlay {...props} /></>)
+    })
+    expect(screen.getByRole('button', { name: en.sidebarQuotaCollapse })).toBeTruthy()
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: en.sidebarQuotaDock })))
+    expect(placement.getSnapshot().mode).toBe('docked')
+    expect(within(sidebarQuota()).queryByRole('button')).toBeNull()
+  })
+
+  it('does not poll quota or the pool on a trend-only card', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A',
+      sidebarQuotaModules: ['trend', 'tabs', 'content', 'pool', 'forecast'] })
+    const read = vi.fn(async () => usage)
+    const readPool = vi.fn()
+    await act(async () => {
+      render(<SidebarQuota wide settings={host.form} usageStore={testUsageStore(read, read)} t={t} readPool={readPool} />)
+    })
+    expect(within(sidebarQuota()).queryByRole('tablist')).toBeNull()
+    expect(sidebarQuota().querySelector('[data-auto="trend"]')).toBeTruthy()
+    expect(read).not.toHaveBeenCalled()
+    expect(readPool).not.toHaveBeenCalled()
+  })
+
+  it('skips quota polling when only an unavailable pool block remains', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: [twoAccounts[0]!], apiKeyEnv: 'ACCOUNT_A',
+      sidebarQuotaModules: ['tabs', 'content', 'pool'] })
+    const read = vi.fn(async () => usage)
+    const readPool = vi.fn()
+    await act(async () => {
+      render(<SidebarQuota wide settings={host.form} usageStore={testUsageStore(read, read)} t={t} readPool={readPool} />)
+    })
+    expect(screen.queryByRole('group', { name: new RegExp(`^${en.usageTitle}:`) })).toBeNull()
+    expect(read).not.toHaveBeenCalled()
+    expect(readPool).not.toHaveBeenCalled()
+  })
+
+  it('keeps SidebarQuotaCard mounted without losing trend range when reordering page modules', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: [twoAccounts[0]!], apiKeyEnv: 'ACCOUNT_A',
+      sidebarQuotaModules: ['quota', 'trend', 'tabs', 'content'] })
+    const read = vi.fn(async () => usage)
+    const readAnalytics = vi.fn(async () => createAnalyticsReport({ range: '30d' }))
+    await act(async () => {
+      render(<SidebarQuota wide settings={host.form} usageStore={testUsageStore(read, read)}
+        readAnalytics={readAnalytics} t={t} />)
+    })
+    const cardBefore = sidebarQuota()
+    await act(async () => { fireEvent.click(within(cardBefore).getByRole('tab', { name: en.sidebarQuotaTabTrend })) })
+    await act(async () => { fireEvent.click(within(cardBefore).getByRole('button', { name: en.sidebarQuotaTrendRange30d })) })
+    expect(within(cardBefore).getByRole('button', { name: en.sidebarQuotaTrendRange30d }).getAttribute('aria-pressed')).toBe('true')
+
+    await act(async () => {
+      const snap = host.form.getSnapshot()
+      host.publish({
+        revision: (snap.revision ?? 0) + 1,
+        value: { ...snap.value, sidebarQuotaModules: ['trend', 'quota', 'tabs', 'content'] },
+        user: { ...snap.user, sidebarQuotaModules: ['trend', 'quota', 'tabs', 'content'] },
+      })
+    })
+    expect(sidebarQuota()).toBe(cardBefore)
+    expect(within(cardBefore).getByRole('tab', { name: en.sidebarQuotaTabTrend }).getAttribute('aria-selected')).toBe('true')
+    expect(within(cardBefore).getByRole('button', { name: en.sidebarQuotaTrendRange30d }).getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('resets tab selection to the default first page after quota-only then restore-default without remounting', async () => {
+    const host = usageSettings({ showSidebarQuota: true, accounts: [twoAccounts[0]!], apiKeyEnv: 'ACCOUNT_A',
+      sidebarQuotaModules: [] })
+    const read = vi.fn(async () => usage)
+    const readAnalytics = vi.fn(async () => createAnalyticsReport({ range: '30d' }))
+    await act(async () => {
+      render(<SidebarQuota wide settings={host.form} usageStore={testUsageStore(read, read)}
+        readAnalytics={readAnalytics} t={t} />)
+    })
+    const cardBefore = sidebarQuota()
+    // 1. Switch live card to Trend tab and choose 30d range.
+    await act(async () => { fireEvent.click(within(cardBefore).getByRole('tab', { name: en.sidebarQuotaTabTrend })) })
+    await act(async () => { fireEvent.click(within(cardBefore).getByRole('button', { name: en.sidebarQuotaTrendRange30d })) })
+    expect(within(cardBefore).getByRole('tab', { name: en.sidebarQuotaTabTrend }).getAttribute('aria-selected')).toBe('true')
+
+    // 2. Switch layout to quota-only.
+    await act(async () => {
+      const snap = host.form.getSnapshot()
+      host.publish({
+        revision: (snap.revision ?? 0) + 1,
+        value: { ...snap.value, sidebarQuotaModules: ['quota', 'tabs', 'content'] },
+        user: { ...snap.user, sidebarQuotaModules: ['quota', 'tabs', 'content'] },
+      })
+    })
+
+    // 3. Restore default layout -> must land on Quota (matching preview), not stale Trend.
+    await act(async () => {
+      const snap = host.form.getSnapshot()
+      host.publish({
+        revision: (snap.revision ?? 0) + 1,
+        value: { ...snap.value, sidebarQuotaModules: [] },
+        user: { ...snap.user, sidebarQuotaModules: [] },
+      })
+    })
+    expect(sidebarQuota()).toBe(cardBefore)
+    expect(within(cardBefore).getByRole('tab', { name: en.sidebarQuotaTabQuota }).getAttribute('aria-selected')).toBe('true')
+    // Switching back to Trend confirms trend range state was preserved without remounting.
+    await act(async () => { fireEvent.click(within(cardBefore).getByRole('tab', { name: en.sidebarQuotaTabTrend })) })
+    expect(within(cardBefore).getByRole('button', { name: en.sidebarQuotaTrendRange30d }).getAttribute('aria-pressed')).toBe('true')
   })
 
   it('keeps the composer pill mounted while the sidebar board floats', async () => {
@@ -660,7 +873,9 @@ describe("conversation usage", () => {
     })
     expect(trigger()).toBeTruthy()
     expect(composerRead).toHaveBeenCalledOnce()
-    expect(trigger().textContent).toContain(accountSuffix('Primary'))
+    expect(trigger().textContent).toContain(percentageLabel(usage))
+    expect(trigger().title).toContain(accountSuffix('Primary'))
+    expect(trigger().querySelector(`.${css.account}`)).toBeNull()
     const board = screen.getByRole('group', { name: /OpenCode Go quota/i })
     expect(board.closest('[class*="sidebarFloatCard"]')).toBeTruthy()
   })
@@ -812,6 +1027,8 @@ describe("conversation usage", () => {
     expect(readAccountUsage).toHaveBeenCalledTimes(callsBeforeCollapse)
     expect(JSON.parse(storage.get('dsh-opencode-go:sidebar-quota-placement:v1')!)).toMatchObject({ collapsed: true })
 
+    // Synthetic pointer events do not register an active pointer in jsdom.
+    Object.assign(pill, { setPointerCapture: vi.fn(), releasePointerCapture: vi.fn() })
     fireEvent.pointerDown(pill, { pointerId: 31, button: 0, clientX: 100, clientY: 100 })
     fireEvent.pointerMove(pill, { pointerId: 31, clientX: 180, clientY: 140 })
     fireEvent.pointerUp(pill, { pointerId: 31, clientX: 180, clientY: 140 })
@@ -824,7 +1041,7 @@ describe("conversation usage", () => {
 
     fireEvent.doubleClick(screen.getByRole('button', { name: en.usageRefresh }))
     expect(screen.getAllByRole('separator', { name: en.sidebarQuotaResizeHandle })).toHaveLength(2)
-    fireEvent.doubleClick(screen.getByText('OpenCode Go', { selector: 'strong' }))
+    fireEvent.doubleClick(screen.getByTitle(en.usageTitle))
     expect(screen.queryAllByRole('separator', { name: en.sidebarQuotaResizeHandle })).toHaveLength(0)
   })
 
@@ -1172,13 +1389,15 @@ describe("conversation usage", () => {
     let view!: ReturnType<typeof render>
     await act(async () => { view = render(<SidebarQuota {...props} wide />) })
     expect(sidebarQuota().classList.contains(sidebar.sidebarCard)).toBe(true)
-    expect(within(sidebarQuota()).getByText('OpenCode Go')).toBeTruthy()
+    const brand = within(sidebarQuota()).getByTitle(en.usageTitle)
+    expect(brand.querySelector('svg')?.getAttribute('width')).toBe('20')
+    expect(brand.textContent).toBe('')
     expect(within(sidebarQuota()).getByText('Backup')).toBeTruthy()
     expect(within(sidebarQuota()).getAllByRole('progressbar')).toHaveLength(3)
     expect(within(sidebarQuota()).getByRole('progressbar', { name: en.usage_rolling }).getAttribute('value')).toBe('0')
     expect(within(sidebarQuota()).getByRole('progressbar', { name: en.usage_weekly }).getAttribute('value')).toBe('10')
     expect(within(sidebarQuota()).getByRole('progressbar', { name: en.usage_monthly }).getAttribute('value')).toBe('7')
-    expect(within(sidebarQuota()).getByRole('progressbar', { name: en.usage_monthly }).classList.contains(css.progressMonthly)).toBe(true)
+    expect(within(sidebarQuota()).getByRole('progressbar', { name: en.usage_monthly }).getAttribute('data-level')).toBe('normal')
     expect(sidebarQuota().getAttribute('aria-label')).toContain(`${en.usage_monthly} 7%`)
     expect(screen.getByRole('button', { name: en.sidebarChooseAccount + ': Backup' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: en.sidebarAnalytics })).toBeNull()
@@ -1342,7 +1561,7 @@ describe("conversation usage", () => {
     expect(readAccountUsage).toHaveBeenLastCalledWith('ACCOUNT_A')
   })
 
-  it('surfaces monthly quota alerts on the input pill and shows per-account quotas in the switcher drill-down', async () => {
+  it('draws monthly quota alerts on the input pill border and shows per-account quotas in the switcher drill-down', async () => {
     const host = usageSettings({ usageDisplay: 'always', accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' })
     host.publish({ writable: true, value: { ...host.form.getSnapshot().value, usageDisplay: 'always', accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' } })
     const highMonthly: GoUsage = {
@@ -1365,20 +1584,191 @@ describe("conversation usage", () => {
         selectAccount={vi.fn(async () => true)}
         t={t} />)
     })
-    expect(trigger().textContent).toContain(`${en.usageMonthShort} 92%`)
-    const monthAlert = trigger().querySelector(`.${css.monthAlert}[data-level="high"]`)
-    expect(monthAlert).not.toBeNull()
-    expect(monthAlert?.textContent).toBe(`${en.usageMonthShort} 92%`)
-    expect(trigger().querySelectorAll(`.${css.suffixSep}`).length).toBeGreaterThanOrEqual(2)
+    expect(trigger().textContent).not.toContain(`${en.usageMonthShort} 92%`)
+    expect(trigger().getAttribute('data-monthly-border')).toBe('')
+    expect(trigger().title).toContain(`${en.usageMonthShort} 92%`)
+    const frame = trigger().parentElement as HTMLElement
+    const progress = frame.querySelector(`.${triggerStyle.monthlyProgress}[data-level="high"]`)
+    expect(progress?.getAttribute('stroke-dasharray')).toBe('92 100')
+    expect(frame.querySelector(`.${triggerStyle.monthlyTrack}`)).not.toBeNull()
 
     showDetails()
     await act(async () => {
       fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: new RegExp(en.accountSwitchAction) }))
     })
-    const options = within(screen.getByRole('dialog')).getAllByRole('option')
+    const options = within(screen.getByRole('listbox', { name: en.accountSwitchTitle })).getAllByRole('option')
     expect(options[1]?.textContent).toContain('Backup')
     expect(options[1]?.textContent).toContain(`${en.usageRollingShort} 15%`)
     expect(options[1]?.textContent).toContain(`${en.usageWeekShort} 40%`)
+  })
+
+  it.each([
+    [50, 'ok', false, null, null],
+    [51, 'ok', true, 'normal', '51 100'],
+    [80, 'ok', true, 'high', '80 100'],
+    [100, 'ok', true, 'limited', '100 100'],
+    [10, 'rate-limited', true, 'limited', '100 100'],
+  ] as const)('maps monthly usage %s%% (%s) to the pill progress border', async (percent, status, active, level, dash) => {
+    const monthlyUsage: GoUsage = { ...usage, monthly: { ...usageWindow, percent, status } }
+    await act(async () => {
+      render(<UsagePill settings={settings} directory={directory('dsh-opencode-go')}
+        usageStore={testUsageStore(vi.fn().mockResolvedValue(monthlyUsage))} t={t} />)
+    })
+    const frame = trigger().parentElement as HTMLElement
+    if (!active) {
+      expect(trigger().getAttribute('data-monthly-border')).toBeNull()
+      expect(frame.querySelector(`.${triggerStyle.monthlyProgress}`)).toBeNull()
+      return
+    }
+    expect(trigger().getAttribute('data-monthly-border')).toBe('')
+    const progress = frame.querySelector(`.${triggerStyle.monthlyProgress}`)
+    expect(progress?.getAttribute('data-level')).toBe(level)
+    expect(progress?.getAttribute('stroke-dasharray')).toBe(dash)
+  })
+
+  it.each([
+    [0, 0, null],
+    [38, 38, 'normal'],
+    [80, 80, 'high'],
+    [100, 100, 'limited'],
+    [10, 100, 'limited'],
+  ] as const)('draws monthly progress in always mode at %s%%', async (percent, dash, level) => {
+    const monthlyUsage: GoUsage = { ...usage, monthly: { ...usageWindow, percent, ...(percent === 10 ? { status: 'rate-limited' as const } : {}) } }
+    const host = usageSettings({ usageDisplay: 'always', usagePillMonthlyBorder: 'always' })
+    await act(async () => {
+      render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+        usageStore={testUsageStore(vi.fn().mockResolvedValue(monthlyUsage))} t={t} />)
+    })
+    const frame = trigger().parentElement as HTMLElement
+    expect(trigger().getAttribute('data-monthly-border')).toBe('')
+    expect(frame.querySelector(`.${triggerStyle.monthlyTrack}`)).not.toBeNull()
+    const progress = frame.querySelector(`.${triggerStyle.monthlyProgress}`)
+    if (dash === 0) {
+      expect(progress).toBeNull()
+      expect(trigger().title).not.toContain(`${en.usageMonthShort} 0%`)
+    } else {
+      expect(progress?.getAttribute('stroke-dasharray')).toBe(`${dash} 100`)
+      expect(progress?.getAttribute('data-level')).toBe(level)
+      expect(trigger().title).toContain(`${en.usageMonthShort} ${dash}%`)
+    }
+  })
+
+  it('never draws monthly progress when the monthly border mode is off', async () => {
+    const monthlyUsage: GoUsage = { ...usage, monthly: { ...usageWindow, percent: 92 } }
+    const host = usageSettings({ usageDisplay: 'always', usagePillMonthlyBorder: 'off' })
+    await act(async () => {
+      render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+        usageStore={testUsageStore(vi.fn().mockResolvedValue(monthlyUsage))} t={t} />)
+    })
+    expect(trigger().getAttribute('data-monthly-border')).toBeNull()
+    expect(trigger().parentElement!.querySelector(`.${triggerStyle.monthlyBorder}`)).toBeNull()
+  })
+
+  it.each([
+    [true, 'alert', 50, false, false, 0, false],
+    [true, 'alert', 60, false, true, 2, false],
+    [false, 'alert', 40, true, false, 0, false],
+    [false, 'alert', 60, true, true, 2, true],
+    [true, 'off', 90, false, false, 0, false],
+    [false, 'off', 90, true, false, 0, false],
+    [true, 'always', 38, false, true, 2, false],
+    [false, 'always', 38, true, true, 2, true],
+    [true, 'always', 0, false, true, 1, false],
+    [false, 'always', 0, true, true, 0, false],
+  ] as const)('combines pill border=%s with monthly mode=%s at %s%%', async (border, mode, percent, borderless, active, paths, ghostTrack) => {
+    const monthlyUsage: GoUsage = { ...usage, monthly: { ...usageWindow, percent } }
+    const host = usageSettings({ usageDisplay: 'always', usagePillBorder: border, usagePillMonthlyBorder: mode })
+    await act(async () => {
+      render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+        usageStore={testUsageStore(vi.fn().mockResolvedValue(monthlyUsage))} t={t} />)
+    })
+    expect(trigger().classList.contains(css.borderless)).toBe(borderless)
+    expect(trigger().getAttribute('data-monthly-border') === '').toBe(active)
+    expect(trigger().getAttribute('data-monthly-stroke') === '').toBe(paths > 0)
+    const frame = trigger().parentElement!
+    expect(frame.querySelectorAll(`.${triggerStyle.monthlyBorder} path`)).toHaveLength(paths)
+    const track = frame.querySelector(`.${triggerStyle.monthlyTrack}`)
+    expect(track?.getAttribute('data-ghost') === 'true').toBe(ghostTrack)
+  })
+
+  it('re-measures monthly border box on border toggle, ResizeObserver updates, 0px radius, and cleans up on unmount', async () => {
+    let box = rectOf(0, 0, 162, 32)
+    let radiusCss = '0px'
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute('data-pill-style') ? box : rectOf(0, 0, 0, 0)
+    })
+    const realGetComputedStyle = window.getComputedStyle.bind(window)
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) => {
+      const style = realGetComputedStyle(element, pseudo)
+      if (element instanceof HTMLElement && element.hasAttribute('data-pill-style')) {
+        return new Proxy(style, {
+          get(target, prop) {
+            if (prop === 'borderTopLeftRadius') return radiusCss
+            const value = Reflect.get(target, prop, target)
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        })
+      }
+      return style
+    })
+    const observe = vi.fn()
+    const disconnect = vi.fn()
+    let resizeCallback: ResizeObserverCallback | undefined
+    const originalRO = globalThis.ResizeObserver
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) { resizeCallback = cb }
+      observe = observe
+      unobserve = vi.fn()
+      disconnect = disconnect
+    } as unknown as typeof ResizeObserver
+    try {
+      const host = usageSettings({ usageDisplay: 'always', usagePillBorder: false, usagePillMonthlyBorder: 'always' })
+      const zeroUsage: GoUsage = { ...usage, monthly: { ...usageWindow, percent: 0 } }
+      await act(async () => {
+        render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+          usageStore={testUsageStore(vi.fn().mockResolvedValue(zeroUsage))} t={t} />)
+      })
+      expect(trigger().parentElement!.querySelector(`.${triggerStyle.monthlyBorder}`)).toBeNull()
+
+      await act(async () => {
+        host.publish({ value: { ...host.form.getSnapshot().value, usagePillBorder: true } })
+      })
+      const svg = () => trigger().parentElement!.querySelector(`.${triggerStyle.monthlyBorder}`) as SVGSVGElement
+      expect(svg().getAttribute('viewBox')).toBe('0 0 162 32')
+      expect(svg().querySelector('path')?.getAttribute('d')).toContain('A 0.01 0.01')
+      expect(observe).toHaveBeenCalledWith(trigger(), { box: 'border-box' })
+
+      const midHost = usageSettings({ usageDisplay: 'always', usagePillBorder: true, usagePillMonthlyBorder: 'always' })
+      cleanup()
+      expect(disconnect).toHaveBeenCalled()
+      box = rectOf(0, 0, 162, 32)
+      radiusCss = '8px'
+      let view!: ReturnType<typeof render>
+      await act(async () => {
+        view = render(<UsagePill settings={midHost.form} directory={directory('dsh-opencode-go')}
+          usageStore={testUsageStore(vi.fn().mockResolvedValue({ ...usage, monthly: { ...usageWindow, percent: 38 } }))} t={t} />)
+      })
+      expect(svg().getAttribute('viewBox')).toBe('0 0 162 32')
+      expect(svg().querySelector('path')?.getAttribute('d')).toContain('A 7.5 7.5')
+
+      box = rectOf(0, 0, 154, 28)
+      await act(async () => {
+        midHost.publish({ value: { ...midHost.form.getSnapshot().value, usagePillBorder: false } })
+      })
+      expect(svg().getAttribute('viewBox')).toBe('0 0 154 28')
+
+      box = rectOf(0, 0, 190, 30)
+      await act(async () => {
+        resizeCallback?.([], {} as ResizeObserver)
+      })
+      expect(svg().getAttribute('viewBox')).toBe('0 0 190 30')
+
+      const disconnectsBefore = disconnect.mock.calls.length
+      view.unmount()
+      expect(disconnect.mock.calls.length).toBeGreaterThan(disconnectsBefore)
+    } finally {
+      globalThis.ResizeObserver = originalRO
+    }
   })
 
   it('refreshes the viewed account and returns to the main account without routing changes', async () => {
@@ -1547,8 +1937,9 @@ describe("conversation usage", () => {
     expect(trigger().querySelectorAll(`.${css.unit}`)).toHaveLength(2)
     expect(trigger().querySelector(`.${triggerStyle.reading}`)?.hasAttribute('data-stale')).toBe(false)
     expect(trigger().querySelector(`.${css.stale}`)).toBeNull()
-    expect(trigger().querySelector(`.${css.account}`)?.textContent).toBe(en.accountDefault)
+    expect(trigger().querySelector(`.${css.account}`)).toBeNull()
     showDetails()
+    expect(within(openPanel()).getByText(en.accountDefault)).toBeTruthy()
     expect(screen.getByRole('progressbar', { name: en.usage_monthly }).getAttribute('value')).toBe('7')
     await tick()
     expect(read).toHaveBeenCalledTimes(2)
@@ -1566,7 +1957,7 @@ describe("conversation usage", () => {
       .mockResolvedValue(updated)
     await act(async () => { render(<UsagePill settings={settings} directory={store} usageStore={testUsageStore(read)} t={t} />) })
     showDetails()
-    const lastUpdated = () => screen.getByText(new RegExp(`^${en.usageLastUpdated}`)).textContent
+    const lastUpdated = () => screen.getByTitle(new RegExp(`^${en.usageLastUpdated}`)).textContent
     const firstUpdated = lastUpdated()
     await tick()
     expect(trigger().textContent).toContain(percentageLabel(usage))
@@ -1631,9 +2022,10 @@ describe("conversation usage", () => {
     await act(async () => { render(<UsagePill settings={settings} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(read)} t={t} />) })
     expect(trigger().textContent).toContain(en.usageUnavailable)
     expect(trigger().textContent).not.toContain(en.usageStaleShort)
-    expect(trigger().title).toBe(trigger().textContent)
-    expect(trigger().querySelector(`.${css.account}`)?.textContent).toBe(en.accountDefault)
+    expect(trigger().title).toBe(trigger().textContent + defaultAccountSuffix)
+    expect(trigger().querySelector(`.${css.account}`)).toBeNull()
     showDetails()
+    expect(within(openPanel()).getByText(en.accountDefault)).toBeTruthy()
     expect(screen.queryByRole('progressbar')).toBeNull()
     expect(screen.getByText(transientMessage)).toBeTruthy()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: en.usageRetry })) })
@@ -1649,7 +2041,7 @@ describe("conversation usage", () => {
     await tick()
     expect(trigger().textContent).toContain(en.usageUnavailable)
     expect(trigger().textContent).not.toContain('%')
-    expect(trigger().title).toBe(trigger().textContent)
+    expect(trigger().title).toBe(trigger().textContent + defaultAccountSuffix)
     showDetails()
     expect(screen.getByRole('alert').textContent).toContain(en.usageRefreshFailed)
     expect(screen.getByRole('alert').textContent).toContain(en.usageUnavailable)
@@ -1680,17 +2072,19 @@ describe("conversation usage", () => {
     const read = vi.fn().mockImplementationOnce(() => new Promise<GoUsage>(() => {})).mockResolvedValue(updated)
     await act(async () => { render(<UsagePill settings={settings} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(read)} t={t} />) })
     expect(read).toHaveBeenCalledTimes(1)
-    expect(trigger().textContent).toBe('…' + defaultAccountSuffix)
+    expect(trigger().textContent).toBe('…')
+    expect(trigger().title).toBe('…' + defaultAccountSuffix)
     await tick(29_000)
     expect(read).toHaveBeenCalledTimes(1)
     await tick(1_000)
     expect(read).toHaveBeenCalledTimes(1)
-    expect(trigger().textContent).toBe('…' + defaultAccountSuffix)
+    expect(trigger().textContent).toBe('…')
     expect(trigger().hasAttribute('data-stale')).toBe(true)
     expect(screen.queryByText(en.usageUnavailable)).toBeNull()
     await tick(30_000)
     expect(read).toHaveBeenCalledTimes(2)
-    expect(trigger().textContent).toBe(percentageLabel(updated) + defaultAccountSuffix)
+    expect(trigger().textContent).toBe(percentageLabel(updated))
+    expect(trigger().title).toBe(percentageLabel(updated) + defaultAccountSuffix)
     expect(trigger().hasAttribute('data-stale')).toBe(false)
   })
 
@@ -1700,12 +2094,12 @@ describe("conversation usage", () => {
       .mockResolvedValue(updated)
     await act(async () => { render(<UsagePill settings={settings} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(read)} t={t} />) })
     expect(read).toHaveBeenCalledTimes(1)
-    expect(trigger().textContent).toBe(percentageLabel(usage) + defaultAccountSuffix)
+    expect(trigger().textContent).toBe(percentageLabel(usage))
     await tick(60_000)
     expect(read).toHaveBeenCalledTimes(2)
     await tick(30_000)
     expect(read).toHaveBeenCalledTimes(2)
-    expect(trigger().textContent).toBe(`${percentageLabel(usage)} · ${en.usageStaleShort}${defaultAccountSuffix}`)
+    expect(trigger().textContent).toBe(`${percentageLabel(usage)} · ${en.usageStaleShort}`)
     expect(trigger().title).toContain(en.usageStaleShort)
     expect(trigger().title).toContain(en.usageLastUpdated)
     expect(trigger().title).toMatch(/\d{1,2}:\d{2}/)
@@ -1718,7 +2112,7 @@ describe("conversation usage", () => {
     expect(screen.getByText(new RegExp(`^${en.usageLastUpdated}`))).toBeTruthy()
     await tick(30_000)
     expect(read).toHaveBeenCalledTimes(3)
-    expect(trigger().textContent).toBe(percentageLabel(updated) + defaultAccountSuffix)
+    expect(trigger().textContent).toBe(percentageLabel(updated))
     expect(trigger().title).toBe(percentageLabel(updated) + defaultAccountSuffix)
     expect(trigger().hasAttribute('data-stale')).toBe(false)
     expect(trigger().querySelector(`.${css.stale}`)).toBeNull()
@@ -1828,21 +2222,26 @@ describe("conversation usage", () => {
     expect(trigger().querySelector(`.${css.unit}`)).toBeNull()
   })
 
-  it('shows a single explicitly named environment account', async () => {
+  it('omits the account name on the composer pill for a single environment account while keeping it in title and popover', async () => {
     const host = usageSettings({ usageDisplay: 'always', apiKeyEnv: 'OPENCODE_API_KEY' })
     const read = vi.fn().mockResolvedValue(usage)
     await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(read)} t={t} />) })
-    expect(trigger().textContent).toBe(percentageLabel(usage) + defaultAccountSuffix)
-    expect(trigger().querySelector(`.${css.account}`)?.textContent).toBe(en.accountDefault)
+    expect(trigger().textContent).toBe(percentageLabel(usage))
+    expect(trigger().title).toBe(percentageLabel(usage) + defaultAccountSuffix)
+    expect(trigger().querySelector(`.${css.account}`)).toBeNull()
+    showDetails()
+    expect(within(openPanel()).getByText(en.accountDefault)).toBeTruthy()
   })
 
-  it('shows a single named account on the composer pill', async () => {
+  it('omits the account name on the composer pill for a single named account while keeping it in title and popover', async () => {
     const host = usageSettings({ usageDisplay: 'always', accounts: [twoAccounts[0]!], apiKeyEnv: 'ACCOUNT_A' })
     const read = vi.fn().mockResolvedValue(usage)
     await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(read)} t={t} />) })
-    expect(trigger().textContent).toBe(percentageLabel(usage) + accountSuffix('Primary'))
+    expect(trigger().textContent).toBe(percentageLabel(usage))
     expect(trigger().title).toContain('Primary')
-    expect(trigger().querySelector(`.${css.account}`)?.textContent).toBe('Primary')
+    expect(trigger().querySelector(`.${css.account}`)).toBeNull()
+    showDetails()
+    expect(within(openPanel()).getByText('Primary')).toBeTruthy()
   })
 
   it('omits the account name when the roster is explicitly empty', async () => {
@@ -1880,7 +2279,35 @@ describe("conversation usage", () => {
     expect(within(openPanel()).queryByRole('button', { name: new RegExp(en.accountSwitchAction) })).toBeNull()
   })
 
-  it('switches the spending account through the drill-down list and returns to the reading', async () => {
+  it('shows a monthly alert with symmetric separators and direct dot level in the switcher', async () => {
+    const host = writableSettings()
+    const reading = { ...usage, monthly: { ...usage.monthly, percent: 100 } }
+    await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+      usageStore={testUsageStore(async () => reading)} t={t} selectAccount={vi.fn()} />) })
+    fireEvent.click(trigger().querySelector(`.${css.compactIcon} svg`)!)
+    fireEvent.click(switchButton())
+    const option = screen.getAllByRole('option')[0]!
+    expect(option.querySelector('.' + css.optionDot)?.getAttribute('data-level')).toBe('limited')
+    const row = option.querySelector('.' + css.optionQuota)!
+    expect(row.getAttribute('data-level')).toBe('limited')
+    expect(row.querySelectorAll(':scope > [data-level="normal"]')).toHaveLength(2)
+    expect(row.querySelector(':scope > [data-level="limited"]')?.textContent).toBe(`${en.usageMonthShort} 100%`)
+    const seps = row.querySelectorAll('.' + css.optionQuotaSep)
+    expect(seps).toHaveLength(2)
+    for (const sep of seps) expect(sep.getAttribute('aria-hidden')).toBe('true')
+  })
+
+  it('marks composer status dots as unknown while quota is still loading', async () => {
+    const host = writableSettings()
+    const pending = new Promise<GoUsage>(() => {})
+    await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+      usageStore={testUsageStore(() => pending)} t={t} selectAccount={vi.fn()} />) })
+    expect(trigger().querySelector('.' + css.pillStatus)?.getAttribute('data-level')).toBe('unknown')
+    fireEvent.click(trigger())
+    expect(openPanel().querySelector('.' + css.dot)?.getAttribute('data-level')).toBe('unknown')
+  })
+
+  it('switches the spending account through the floating switcher popover while keeping quota bars visible', async () => {
     const host = writableSettings()
     const read = vi.fn().mockResolvedValue(usage)
     const selectAccount = vi.fn().mockResolvedValue(true)
@@ -1888,6 +2315,8 @@ describe("conversation usage", () => {
     fireEvent.click(trigger().querySelector(`.${css.compactIcon} svg`)!)
     fireEvent.click(switchButton())
     const list = screen.getByRole('listbox', { name: en.accountSwitchTitle })
+    expect(openPanel().contains(list)).toBe(false)
+    expect(within(openPanel()).getAllByRole('progressbar')).toHaveLength(3)
     const options = within(list).getAllByRole('option')
     expect(options.map(option => option.querySelector('.' + css.optionName)?.textContent)).toEqual(['Primary', 'Backup'])
     expect(options[0]!.querySelector('.' + css.optionQuota)?.textContent).toBe(percentageLabel(usage))
@@ -1898,23 +2327,24 @@ describe("conversation usage", () => {
     expect(selectAccount).toHaveBeenCalledWith('ACCOUNT_B')
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(within(openPanel()).getAllByRole('progressbar')).toHaveLength(3)
-    expect(openPanel().contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(switchButton())
   })
 
-  it('keeps the list open with the failure notice when the host refuses the switch', async () => {
+  it('keeps the floating switcher open with the failure notice when the host refuses the switch', async () => {
     const host = writableSettings()
     const selectAccount = vi.fn().mockRejectedValue(new Error('settings are read-only'))
     await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))} t={t} selectAccount={selectAccount} />) })
     showDetails()
     fireEvent.click(switchButton())
-    const options = within(screen.getByRole('listbox', { name: en.accountSwitchTitle })).getAllByRole('option')
+    const list = screen.getByRole('listbox', { name: en.accountSwitchTitle })
+    const options = within(list).getAllByRole('option')
     await act(async () => { fireEvent.click(options[1]!) })
     expect(screen.getByRole('alert').textContent).toBe(en.accountSwitchFailed)
     expect(screen.getByRole('listbox', { name: en.accountSwitchTitle })).toBeTruthy()
-    expect(openPanel().contains(document.activeElement)).toBe(true)
+    expect(list.contains(document.activeElement)).toBe(true)
   })
 
-  it('walks the account list with the arrow keys, Home and End, and restores the trigger on Escape', async () => {
+  it('walks the account list with the arrow keys, Home and End, and restores the account chip on Escape', async () => {
     const host = writableSettings()
     await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))} t={t} selectAccount={vi.fn()} />) })
     showDetails()
@@ -1938,8 +2368,11 @@ describe("conversation usage", () => {
     fireEvent.keyDown(list, { key: 'Escape' })
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(openPanel()).toBeTruthy()
-    expect(openPanel().contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(switchButton())
     expect(within(openPanel()).getAllByRole('progressbar')).toHaveLength(3)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger())
   })
 
   it('moves focus into the panel and wires the trigger to it with aria-controls', async () => {
@@ -1985,21 +2418,70 @@ describe("conversation usage", () => {
     }
   })
 
-  it('focuses the current account when the drill-down opens and restores the trigger from its back button', async () => {
+  it('focuses the current account when the floating switcher opens and closes it on chip toggle or panel click', async () => {
     const host = writableSettings('ACCOUNT_B')
     await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))} t={t} selectAccount={vi.fn()} />) })
     showDetails()
     fireEvent.click(switchButton())
-    const options = within(openPanel()).getAllByRole('option')
+    const options = within(screen.getByRole('listbox', { name: en.accountSwitchTitle })).getAllByRole('option')
     const selected = options.find(option => option.getAttribute('aria-selected') === 'true')!
     expect(selected.querySelector('.' + css.optionName)?.textContent).toBe('Backup')
     expect(document.activeElement).toBe(selected)
     expect(selected.tabIndex).toBe(0)
     for (const option of options) if (option !== selected) expect(option.tabIndex).toBe(-1)
-    fireEvent.click(within(openPanel()).getByRole('button', { name: en.accountSwitchBack }))
+    fireEvent.click(switchButton())
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(within(openPanel()).getAllByRole('progressbar')).toHaveLength(3)
-    expect(openPanel().contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(switchButton())
+    fireEvent.click(switchButton())
+    expect(screen.getByRole('listbox', { name: en.accountSwitchTitle })).toBeTruthy()
+    fireEvent.mouseDown(openPanel().querySelector(`.${css.panelHead} strong`)!)
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(openPanel()).toBeTruthy()
+  })
+
+  it('explains Console balance charges when a single account reaches its plan limit', async () => {
+    const host = usageSettings({ accountMode: 'single', singleAccountId: 'primary', usageDisplay: 'always' })
+    const limit = { ...usageWindow, percent: 100, resetsAt: new Date(Date.now() + 60_000).toISOString() }
+    const store = testUsageStore(vi.fn().mockResolvedValue({ ...usage, weekly: limit }))
+    await act(async () => {
+      render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={store} t={t} />)
+    })
+    showDetails()
+    expect(within(openPanel()).getByText(/Use balance/).textContent).toBe(en.singleExhausted)
+  })
+
+  it.each(['precision', 'tonal', 'segmented'] as const)('renders quota popover style %s and matching floating account switcher', async usagePanelStyle => {
+    const host = writableSettings('ACCOUNT_A')
+    host.publish({ value: { ...host.form.getSnapshot().value, usageDisplay: 'always', usagePanelStyle, accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' } })
+    const zeroUsage: GoUsage = {
+      ...usage,
+      rolling: { ...usageWindow, percent: 0, status: 'ok' },
+      weekly: { ...usageWindow, percent: 93, status: 'ok' },
+      monthly: { ...usageWindow, percent: 100, status: 'rate-limited' },
+    }
+    await act(async () => { render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={testUsageStore(vi.fn().mockResolvedValue(zeroUsage))} t={t} selectAccount={vi.fn()} />) })
+    showDetails()
+    const dialog = openPanel()
+    expect(dialog.getAttribute('data-panel-style')).toBe(usagePanelStyle)
+    expect(within(dialog).getAllByRole('progressbar')).toHaveLength(3)
+    expect(dialog.querySelector<HTMLProgressElement>(`progress.${css.high}`)?.value).toBe(93)
+    expect(dialog.querySelector<HTMLProgressElement>(`progress.${css.limited}`)?.value).toBe(100)
+    if (usagePanelStyle === 'precision') {
+      expect(dialog.querySelector(`.${css.trackWrap}`)?.childElementCount).toBe(1)
+      expect(dialog.querySelector('progress')?.value).toBe(0)
+    } else if (usagePanelStyle === 'tonal') {
+      expect(dialog.querySelectorAll(`.${css.winDot}`)).toHaveLength(3)
+    } else {
+      expect(dialog.querySelectorAll(`.${css.segCell}`)).toHaveLength(60)
+    }
+    fireEvent.click(switchButton())
+    const pop = screen.getByRole('listbox', { name: en.accountSwitchTitle }).closest(`.${css.accountPopover}`)
+    expect(pop?.getAttribute('data-panel-style')).toBe(usagePanelStyle)
+    if (usagePanelStyle === 'tonal') {
+      expect(pop!.querySelectorAll(`.${css.optionAvatar}`)).toHaveLength(2)
+      expect(pop!.querySelectorAll(`.${css.optionMiniTrack}`).length).toBeGreaterThanOrEqual(2)
+    }
   })
 
   it('opens the shared analytics dialog from the expanded panel', async () => {
@@ -2116,53 +2598,195 @@ describe("conversation usage", () => {
         usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))} t={t} />)
     })
     const root = trigger().parentElement as HTMLElement
-    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.native.light.bg)
+    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.light.bg)
     showDetails()
     expect(within(openPanel()).queryByRole('group', { name: /^(Theme|主题)$/ })).toBeNull()
     expect(openPanel().querySelector('[data-theme]')).toBeNull()
     await act(async () => theme.setScheme('dark'))
-    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.native.dark.bg)
+    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.dark.bg)
     expect(openPanel()).toBeTruthy()
     expect(theme.themeListenerCount()).toBe(1)
     cleanup()
     expect(theme.themeListenerCount()).toBe(0)
   })
 
-  it('uses the saved Classic selection in the pill instead of the Native default', async () => {
-    const host = usageSettings({ usageDisplay: 'always', appearanceTheme: 'classic' })
+  it('ignores the retired Classic selection in old settings', async () => {
+    const legacy = { usageDisplay: 'always' as const, appearanceTheme: 'classic' }
+    const host = usageSettings(legacy)
     await act(async () => {
       render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
         usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))} t={t} />)
     })
     const root = trigger().parentElement as HTMLElement
-    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.classic.light.bg)
-    expect(root.style.getPropertyValue('--go-display-font')).toContain('Anthropic Serif')
+    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.light.bg)
+    expect(root.style.getPropertyValue('--go-display-font')).toContain('--dsw-font-family')
     showDetails()
     expect(openPanel()).toBeTruthy()
   })
+
+  it('portals the usage popover to document.body with fixed clamping, inside/outside click handling, and capture Escape', async () => {
+    const host = writableSettings()
+    const onEnclosingModalEscape = vi.fn()
+    const enclosingListener = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) onEnclosingModalEscape()
+    }
+    document.addEventListener('keydown', enclosingListener)
+    const originalRect = HTMLElement.prototype.getBoundingClientRect
+    const innerWidth = window.innerWidth
+    const innerHeight = window.innerHeight
+    let triggerRect = rectOf(820, 700, 140, 28)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('aria-haspopup') === 'dialog') return triggerRect
+      if (this.getAttribute('role') === 'dialog') return rectOf(0, 0, 328, 203)
+      return originalRect.call(this)
+    })
+    try {
+      await act(async () => {
+        render(
+          <div data-testid="composer-seat" style={{ overflow: 'hidden', willChange: 'transform', position: 'relative' }}>
+            <UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+              usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))} t={t} selectAccount={vi.fn()} />
+          </div>,
+        )
+      })
+      const seat = screen.getByTestId('composer-seat')
+      showDetails()
+      const dialog = openPanel()
+      expect(dialog.parentElement).toBe(document.body)
+      expect(seat.contains(dialog)).toBe(false)
+      expect(dialog.style.left).toBe('632px')
+      expect(dialog.style.bottom).toBe('77px')
+
+      // Moving the trigger near the left edge and resizing repositions & clamps inside the viewport.
+      triggerRect = rectOf(10, 40, 140, 28)
+      act(() => { fireEvent(window, new Event('resize')) })
+      expect(dialog.style.left).toBe('12px')
+      expect(dialog.style.top).toBe('77px')
+
+      // Inside pointerdown/mousedown on the portaled panel must keep it open.
+      fireEvent.pointerDown(within(dialog).getByText(en.usageTitle))
+      fireEvent.mouseDown(within(dialog).getByText(en.usageTitle))
+      expect(openPanel()).toBe(dialog)
+
+      // Capture-phase Escape closes the popover and stops propagation before an enclosing modal's bubble listener.
+      fireEvent.keyDown(dialog, { key: 'Escape' })
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(onEnclosingModalEscape).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(trigger())
+
+      // Outside pointerdown closes the portaled popover, and focusin outside closes without pulling focus back.
+      showDetails()
+      expect(openPanel()).toBeTruthy()
+      fireEvent.pointerDown(document.body)
+      expect(screen.queryByRole('dialog')).toBeNull()
+
+      const externalInput = document.createElement('input')
+      document.body.appendChild(externalInput)
+      try {
+        showDetails()
+        expect(openPanel()).toBeTruthy()
+        act(() => { externalInput.focus(); fireEvent.focusIn(externalInput) })
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(document.activeElement).toBe(externalInput)
+      } finally {
+        externalInput.remove()
+      }
+    } finally {
+      document.removeEventListener('keydown', enclosingListener)
+      Object.defineProperty(window, 'innerWidth', { value: innerWidth, configurable: true })
+      Object.defineProperty(window, 'innerHeight', { value: innerHeight, configurable: true })
+    }
+  })
+
+  it('keeps the usage popover open and focused when switching accounts changes callingRef or credentialRevision bumps', async () => {
+    const host = writableSettings('ACCOUNT_A')
+    const usageStore = testUsageStore(vi.fn().mockResolvedValue(usage), vi.fn().mockResolvedValue(usage))
+    let currentSession = { ref: 'ACCOUNT_A' }
+    let view!: ReturnType<typeof render>
+    const selectAccount = vi.fn(async (ref: string) => {
+      currentSession = { ref }
+      view.rerender(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={usageStore}
+        sessionId="chat-1" sessionAccount={currentSession} selectAccount={selectAccount} t={t} />)
+      return true
+    })
+    await act(async () => {
+      view = render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')} usageStore={usageStore}
+        sessionId="chat-1" sessionAccount={currentSession} selectAccount={selectAccount} t={t} />)
+    })
+    showDetails()
+    const initialDialog = openPanel()
+    fireEvent.click(switchButton())
+    const options = within(screen.getByRole('listbox', { name: en.accountSwitchTitle })).getAllByRole('option')
+    await act(async () => { fireEvent.click(options[1]!) })
+    expect(selectAccount).toHaveBeenCalledWith('ACCOUNT_B')
+    expect(openPanel()).toBe(initialDialog)
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(openPanel().contains(document.activeElement)).toBe(true)
+
+    await act(async () => { usageStore.invalidate('ACCOUNT_B') })
+    expect(openPanel()).toBe(initialDialog)
+  })
+
+  it('prevents native Escape propagation from UsageAccountList to enclosing document bubble listeners', async () => {
+    const { UsageAccountList } = await import('../../src/client/usage/UsageAccountList.tsx')
+    const onBack = vi.fn()
+    const onOuterEscape = vi.fn()
+    const outerListener = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) onOuterEscape()
+    }
+    document.addEventListener('keydown', outerListener)
+    try {
+      render(<UsageAccountList usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))}
+        accounts={twoAccounts} activeRef="ACCOUNT_A" usage={usage}
+        switching={false} switchFailed={false} switchTo={vi.fn()} onBack={onBack} t={t} />)
+      const option = screen.getAllByRole('option')[0]!
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      option.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(true)
+      expect(onBack).toHaveBeenCalledOnce()
+      expect(onOuterEscape).not.toHaveBeenCalled()
+    } finally {
+      document.removeEventListener('keydown', outerListener)
+    }
+  })
+
+  it('allows switching session accounts in read-only settings deployments (writable: false)', async () => {
+    const host = usageSettings({ usageDisplay: 'always', accounts: twoAccounts, apiKeyEnv: 'ACCOUNT_A' })
+    expect(host.form.getSnapshot().writable).toBe(false)
+    const selectAccount = vi.fn().mockResolvedValue(true)
+    await act(async () => {
+      render(<UsagePill settings={host.form} directory={directory('dsh-opencode-go')}
+        usageStore={testUsageStore(vi.fn().mockResolvedValue(usage))} selectAccount={selectAccount} t={t} />)
+    })
+    showDetails()
+    fireEvent.click(switchButton())
+    const options = within(screen.getByRole('listbox', { name: en.accountSwitchTitle })).getAllByRole('option')
+    await act(async () => { fireEvent.click(options[1]!) })
+    expect(selectAccount).toHaveBeenCalledWith('ACCOUNT_B')
+  })
 })
 
-describe('Native and Classic presentation', () => {
+describe('DSH presentation', () => {
   beforeEach(() => { localStorage.clear() })
 
   afterEach(() => { cleanup(); localStorage.clear() })
 
-  it('exposes two visual themes in two Host schemes and carries every token into the style', () => {
-    expect(Object.keys(GO_THEME_TOKENS).sort()).toEqual(['classic', 'native'])
-    const style = themeStyle(GO_THEME_TOKENS.native.dark) as Record<string, string>
+  it('subscribes only to host schemes and carries the host palette into the style', () => {
+    expect(Object.keys(GO_THEME_TOKENS).sort()).toEqual(['dark', 'light'])
+    const style = themeStyle(GO_THEME_TOKENS.dark) as Record<string, string>
     const properties = {
       bg: '--go-bg', surface: '--go-surface', surface2: '--go-surface-2', border: '--go-border',
       text: '--go-text', muted: '--go-muted', accent: '--go-accent',
       success: '--go-success', warning: '--go-warning', danger: '--go-danger',
     } as const
     for (const [key, property] of Object.entries(properties)) {
-      expect(style[property]).toBe(GO_THEME_TOKENS.native.dark[key as keyof typeof properties])
+      expect(style[property]).toBe(GO_THEME_TOKENS.dark[key as keyof typeof properties])
     }
     expect(style['--go-number-font']).toContain('monospace')
   })
 
-  function Probe({ theme }: { theme?: OpencodeGoTheme }) {
-    const tokens = useGoThemeTokens(theme)
+  function Probe() {
+    const tokens = useGoThemeTokens()
     return <span data-testid="probe" data-bg={tokens.bg} data-accent={tokens.accent} data-display-font={tokens.displayFont} />
   }
 
@@ -2174,10 +2798,10 @@ describe('Native and Classic presentation', () => {
       <HostSchemeProvider source={hostSchemeOf(light as never)}><Probe /></HostSchemeProvider>
     </>)
     const [first, second] = screen.getAllByTestId('probe')
-    expect(first.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.native.dark.bg)
-    expect(second.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.native.light.bg)
+    expect(first.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.dark.bg)
+    expect(second.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.light.bg)
     await act(async () => light.setScheme('dark'))
-    expect(second.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.native.dark.bg)
+    expect(second.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.dark.bg)
     expect(dark.on).toHaveBeenCalledExactlyOnceWith('theme/change', expect.any(Function))
   })
 
@@ -2187,24 +2811,61 @@ describe('Native and Classic presentation', () => {
     const theme = testHostTheme()
     render(<HostSchemeProvider source={hostSchemeOf(theme as never)}><Probe /></HostSchemeProvider>)
     const probe = screen.getByTestId('probe')
-    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.native.light.bg)
+    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.light.bg)
     await act(async () => theme.setScheme('dark'))
-    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.native.dark.bg)
-    expect(probe.getAttribute('data-accent')).toBe(GO_THEME_TOKENS.native.dark.accent)
+    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.dark.bg)
+    expect(probe.getAttribute('data-accent')).toBe(GO_THEME_TOKENS.dark.accent)
     await act(async () => theme.setScheme('light'))
-    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.native.light.bg)
+    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.light.bg)
     expect(write).not.toHaveBeenCalled()
     write.mockRestore()
   })
+})
 
-  it('selects Classic explicitly without reading or writing a legacy local preference', async () => {
-    const theme = testHostTheme()
-    render(<HostSchemeProvider source={hostSchemeOf(theme as never)}><Probe theme="classic" /></HostSchemeProvider>)
-    const probe = screen.getByTestId('probe')
-    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.classic.light.bg)
-    expect(probe.getAttribute('data-display-font')).toContain('Anthropic Serif')
-    await act(async () => theme.setScheme('dark'))
-    expect(probe.getAttribute('data-bg')).toBe(GO_THEME_TOKENS.classic.dark.bg)
-    expect(probe.getAttribute('data-accent')).toBe(GO_THEME_TOKENS.classic.dark.accent)
+describe('SidebarQuotaCard countdown and pluralization copy', () => {
+  afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks() })
+
+  it('avoids "resets in now" for due monthly cycle resets and singularizes "1 day" forecast copy', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2026-11-10T00:00:00Z'))
+    localStorage.setItem('dsh-opencode-go.sidebar-quota-monthly-baseline', JSON.stringify({
+      primary: {
+        windowKey: '2026-11-10T00:00:00Z',
+        firstSeenAt: Date.parse('2026-11-08T00:00:00Z'),
+        firstPercent: 10,
+      },
+    }))
+    const dueUsage: GoUsage = {
+      source: 'primary',
+      rolling: { status: 'ok', percent: 20, resetsAt: '2026-11-10T00:00:00Z' },
+      weekly: { status: 'ok', percent: 40, resetsAt: '2026-11-15T00:00:00Z' },
+      monthly: { status: 'ok', percent: 90, resetsAt: '2026-11-10T00:00:00Z' },
+    }
+    const store = testUsageStore(vi.fn(), async () => dueUsage)
+    const { SidebarQuotaCard } = await import('../../src/client/usage/SidebarQuotaCard.tsx')
+    const rootRef = { current: null }
+    const iconRef = { current: null }
+    render(<SidebarQuotaCard
+      usageStore={store}
+      quotaStyle="gauge"
+      t={(k, p) => {
+        let s = (en as Record<string, string>)[k] ?? k
+        if (p) for (const [name, value] of Object.entries(p)) s = s.replaceAll(`{${name}}`, String(value))
+        return s
+      }}
+      getLocale={() => 'en'}
+      accounts={[{ id: 'primary', name: 'Primary', apiKeyEnv: 'OPENCODE_API_KEY' }]}
+      activeRef="OPENCODE_API_KEY"
+      callingRef="OPENCODE_API_KEY"
+      analyticsOpen={false}
+      onAnalyticsOpenChange={() => {}}
+      variant="sidebar"
+      iconRef={iconRef}
+      rootRef={rootRef}
+    />)
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(document.body.textContent).not.toContain('resets in now')
+    expect(document.body.textContent).toContain('This cycle · resets now')
+    expect(document.body.textContent).not.toContain('1 days')
   })
 })

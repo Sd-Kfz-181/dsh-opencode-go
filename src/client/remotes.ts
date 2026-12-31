@@ -3,7 +3,8 @@ import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import {
   sessionAccountCodec,
-  type AnalyticsQuery, type ConnectionProbeInput, type GoSessionAccount, type OpencodeGoSettings,
+  type AnalyticsQuery, type ConnectionProbeInput, type GoSessionAccount,
+  type OpencodeGoSettings,
 } from '../shared/contracts.ts'
 import type { PageReaders } from './pages/types.ts'
 import type { ExecuteAccountCommand } from './settings/account-actions.ts'
@@ -81,7 +82,8 @@ export function createGoRemotes(ctx: Context, mounted: Promise<unknown>, setting
   const describeCredentials: Context['remote']['credentials']['describe'] = refs => ctx.remote.credentials.describe(refs)
   return {
     readers, usage, catalog: createSharedModelCatalog(readModels, () => endpointKeyOf(settings())),
-    probeConnection, describeCredentials, readPool, execute, sessions: createSessionRemote(ctx, mounted),
+    probeConnection,
+    describeCredentials, readPool, execute, sessions: createSessionRemote(ctx, mounted),
   }
 }
 
@@ -149,5 +151,10 @@ export function createSessionRemote(ctx: Context, mounted: Promise<unknown>) {
     // Only the stream may publish a selection. A late acknowledgement can be obsolete.
     return result.ok && result.value.ref === ref
   }
-  return { follow, select }
+  async function changeGlobal(command: { kind: 'select-single-account'; ref: string } | { kind: 'set-account-mode'; mode: 'smart' }): Promise<boolean> {
+    await mounted
+    const result = await ctx.remote.opencodeGoAccounts.execute(command)
+    return result.ok && result.value === 'applied'
+  }
+  return { follow, select, changeGlobal }
 }

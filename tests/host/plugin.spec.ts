@@ -18,6 +18,7 @@ import * as OpencodeGo from '../../src/index.ts'
 import { apply } from '../../src/index.ts'
 import { autoEnableModelOps, parseGoModelCatalog } from '../../src/shared/contracts.ts'
 import { configOf, context, mountRemotes, invokeRemote, requestOf } from '../support/host.ts'
+import { createSession, mountSessions } from '../support/sessions.ts'
 import { closeMockGateways, listingBody, mockGateway, textEvents, fullLiveListing } from '../support/gateway.ts'
 import SettingsForms from '@deepseek-ai/dsh-settings'
 import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -98,6 +99,18 @@ describe("route lifecycle", () => {
     config.apiKeyEnv = 'KEY_A'
     ctx.emit('loader/volatile-update', [])
     expect(await pool()).toMatchObject({ coolingRefs: ['KEY_A'] })
+  })
+
+  it('prefers Cordis use when both registration APIs exist', async () => {
+    const ctx = context()
+    await ctx.plugin(LlmRuntime)
+    const use = vi.fn(ctx.plugin.bind(ctx))
+    Object.defineProperty(ctx, 'use', { value: use, configurable: true })
+    const gateway = await mockGateway({ status: 200, body: listingBody(['deepseek-v4.1-flash']) })
+    vi.stubEnv('OPENCODE_API_KEY', 'fixture-cordis-use')
+    apply(ctx, configOf(gateway.url))
+    await waitForRoute(ctx)
+    expect(use).toHaveBeenCalledTimes(5)
   })
 
   it('preserves the loop identity at the host stream seam and leaves auxiliary calls unmarked', async () => {
@@ -852,14 +865,14 @@ describe('profile forms and live configuration', () => {
     describe.mockClear()
     resolve.mockClear()
 
-    ctx.emit('loader/volatile-update', [['appearanceTheme']])
+    ctx.emit('loader/volatile-update', [['usagePanelStyle']])
     await new Promise<void>(done => setImmediate(done))
     expect(describe).not.toHaveBeenCalled()
     expect(resolve).not.toHaveBeenCalled()
 
     unreadable = true
     ctx.emit('credentials/reference-updated', 'BACKUP_KEY')
-    ctx.emit('loader/volatile-update', [['appearanceTheme']])
+    ctx.emit('loader/volatile-update', [['usagePanelStyle']])
     const backupReads = () => resolve.mock.calls.filter(([ref]) => ref === 'BACKUP_KEY').length
     await expect.poll(backupReads).toBe(2)
     expect(resolve.mock.calls.filter(([ref]) => ref === 'OPENCODE_API_KEY')).toHaveLength(0)
@@ -868,7 +881,7 @@ describe('profile forms and live configuration', () => {
     })
 
     unreadable = false
-    ctx.emit('loader/volatile-update', [['appearanceTheme']])
+    ctx.emit('loader/volatile-update', [['usagePanelStyle']])
     await expect.poll(backupReads).toBe(3)
     expect(await pool()).toMatchObject({
       accounts: [{ state: 'configured' }, { state: 'configured' }], configuredCount: 2, ready: true,
@@ -997,6 +1010,35 @@ describe('profile forms and live configuration', () => {
     expect(await ids()).toEqual(['b'])
   })
 
+  it('does not auto-enable configurationMissing or deprecated models when they become available while auto-enable is off', async () => {
+    const gateway = await mockGateway({
+      status: 200,
+      body: modelsDocument({
+        a: modelEntry(),
+        b: modelEntry({ api: {} }),
+        c: modelEntry({ status: 'deprecated' }),
+        d: modelEntry({ status: 'deprecated' }),
+      }),
+    })
+    const { ctx, view } = await profile(gateway.url, { modelVisibility: { d: true } })
+    const read = async () => parseGoModelCatalog(await invokeRemote(ctx, { namespace: 'opencodeGoModels', method: 'read', args: {} }))
+    const ids = async () => (await ctx.llm.listModels('dsh-opencode-go')).map(model => model.id)
+    await expect.poll(() => ctx.llm.listProviders()).toHaveLength(1)
+    const catalog = await read()
+    expect(await ids()).toEqual(['a', 'd'])
+    const { value, revision } = view()
+    await ctx.settings.mutate('opencode-go', autoEnableModelOps(catalog.models, value as OpencodeGoConfig, false), revision)
+    expect(view().user).toMatchObject({ autoEnableNewModels: false, knownModelIds: ['a', 'd'] })
+    gateway.setModelListing(200, modelsDocument({
+      a: modelEntry(),
+      b: modelEntry(),
+      c: modelEntry(),
+      d: modelEntry({ status: 'deprecated' }),
+    }))
+    await read()
+    expect(await ids()).toEqual(['a', 'd'])
+  })
+
   it('treats a model absent when auto-enable resumes as a future addition when it returns', async () => {
     const gateway = await mockGateway({ status: 200, body: listingBody(['a', 'b']) })
     const { ctx, view } = await profile(gateway.url, { autoEnableNewModels: false, knownModelIds: ['a'] })
@@ -1031,6 +1073,58 @@ describe('profile forms and live configuration', () => {
     expect(updated).toHaveBeenCalledWith('dsh-opencode-go')
     expect(await ids()).toEqual(['approved'])
     expect(entry.fiber).toBe(fiber)
+  })
+
+  it('refreshes the picker and effective DSH metadata when model context window or default effort overrides change', async () => {
+    const gateway = await mockGateway({ status: 200, body: modelsDocument({
+      'deepseek-v4.1-flash': modelEntry({
+        limit: { context: 1_000_000, output: 384_000 },
+        capabilities: { reasoning: { supported: true, toggle: true, effort: ['low', 'high'] } },
+      }),
+    }) })
+    const { ctx, view } = await profile(gateway.url)
+    await expect.poll(() => ctx.llm.listProviders()).toHaveLength(1)
+    expect((await ctx.llm.resolveModelInfo('dsh-opencode-go', 'deepseek-v4.1-flash')).context?.contextWindow).toBe(1_000_000)
+    expect((await ctx.llm.resolveModelInfo('dsh-opencode-go', 'deepseek-v4.1-flash')).reasoning?.defaultEffort).toBeUndefined()
+    const updated = vi.fn()
+    ctx.on('llm/models-updated', updated)
+    await ctx.settings.mutate('opencode-go', [
+      { op: 'set', path: ['modelContextWindows', 'deepseek-v4.1-flash'], value: 200_000 },
+    ], view().revision)
+    expect(updated).toHaveBeenCalledWith('dsh-opencode-go')
+    expect((await ctx.llm.resolveModelInfo('dsh-opencode-go', 'deepseek-v4.1-flash')).context?.contextWindow).toBe(200_000)
+
+    updated.mockClear()
+    await ctx.settings.mutate('opencode-go', [
+      { op: 'set', path: ['modelDefaultEffort', 'deepseek-v4.1-flash'], value: 'high' },
+    ], view().revision)
+    expect(updated).toHaveBeenCalledWith('dsh-opencode-go')
+    expect((await ctx.llm.resolveModelInfo('dsh-opencode-go', 'deepseek-v4.1-flash')).reasoning?.defaultEffort).toBe('high')
+  })
+
+  it('keeps catalog pricing intact for session USD cost calculation when refreshMinutes changes', async () => {
+    const gateway = await mockGateway({ status: 200, body: modelsDocument({ 'deepseek-v4.1-flash': pricedGoEntry() }) })
+    const { ctx } = await profile(gateway.url, { refreshMinutes: 60 })
+    await mountSessions(ctx)
+    await expect.poll(() => ctx.llm.listProviders()).toHaveLength(1)
+    expect((await ctx.llm.listModels('dsh-opencode-go')).map(model => model.id)).toEqual(['deepseek-v4.1-flash'])
+    const session = await createSession(ctx, SessionId('usage-refresh-minutes'))
+    session.append('assistant/message', {
+      turn: 1,
+      message: { source: { kind: 'model', provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' } },
+      usage: { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 2000, cacheWriteTokens: 0 },
+    } as never, { surfaceOp: 'append' })
+    const readUsage = () => invokeRemote(ctx, {
+      namespace: 'opencodeGoSessionUsage', method: 'read', args: { sessionId: session.id },
+    }) as Promise<{ costComplete: boolean; costMicroCents?: number }>
+    const before = await readUsage()
+    expect(before.costComplete).toBe(true)
+    expect(before.costMicroCents).toBeGreaterThan(0)
+
+    await ctx.settings.update('opencode-go', { refreshMinutes: 15 })
+    const after = await readUsage()
+    expect(after.costComplete).toBe(true)
+    expect(after.costMicroCents).toBe(before.costMicroCents)
   })
 
   it('upgrades a previous profile and persists transport without remounting or enabling a legacy route', async () => {
@@ -1126,6 +1220,11 @@ describe('profile forms and live configuration', () => {
     expect(view().value).toMatchObject({ apiKeyEnv: 'OPENCODE_API_KEY' })
     expect(entry.fiber).toBe(fiber)
     await expect(command({ kind: 'remove', ref: 'invalid reference' })).rejects.toMatchObject({ code: 'gateway/input-invalid' })
+    await expect(command({ kind: 'add', id: 'b'.repeat(32), name: 'Bad', key: 'Bearer sk-go-12345' })).rejects.toMatchObject({ code: 'gateway/input-invalid' })
+    await expect(command({ kind: 'replace-key', ref: 'OPENCODE_API_KEY', key: 'bad\nkey' })).rejects.toMatchObject({ code: 'gateway/input-invalid' })
+    expect(secrets.get('OPENCODE_API_KEY')).toBe('profile-key')
+    expect(await command({ kind: 'replace-key', ref: 'OPENCODE_API_KEY', key: '  trimmed-fixture-key  ' })).toBe('applied')
+    expect(secrets.get('OPENCODE_API_KEY')).toBe('trimmed-fixture-key')
   })
 
   it('reads and switches a session account through the real owner RPC without rewriting the profile', async () => {
@@ -1136,12 +1235,60 @@ describe('profile forms and live configuration', () => {
     await expect(call('execute', { command: { kind: 'add', id: 'a'.repeat(32), name: 'Backup', key: 'backup-fixture-key' } }))
       .resolves.toBe('applied')
     const ref = 'DSH_OPENCODE_GO_ACCOUNT_' + 'A'.repeat(32)
+    const readSession = async (sessionId: string) => {
+      const controller = new AbortController()
+      const peer = {
+        id: 'stream-owner' as never, ctx, principal: { kind: 'owner' as const },
+        signal: controller.signal, interactions: 'none' as const, dispose: () => ctx.fiber.dispose(),
+      }
+      const stream = (await ctx.typertGateway.stream({
+        namespace: 'opencodeGoAccounts', method: 'followSession', args: { sessionId },
+        peer, signal: controller.signal,
+      }))[Symbol.asyncIterator]()
+      try {
+        return (await stream.next()).value
+      } finally {
+        controller.abort()
+        await stream.next().catch(() => {})
+      }
+    }
     const initial = view()
-    await expect(call('readSession', { sessionId: 'first' })).resolves.toEqual({ ref: 'OPENCODE_API_KEY' })
+    await expect(readSession('first')).resolves.toEqual({ ref: 'OPENCODE_API_KEY' })
     await expect(call('selectSession', { sessionId: 'first', ref })).resolves.toEqual({ ref })
-    await expect(call('readSession', { sessionId: 'first' })).resolves.toEqual({ ref })
-    await expect(call('readSession', { sessionId: 'new-chat' })).resolves.toEqual({ ref: 'OPENCODE_API_KEY' })
+    await expect(readSession('first')).resolves.toEqual({ ref })
+    await expect(readSession('new-chat')).resolves.toEqual({ ref: 'OPENCODE_API_KEY' })
     expect(view()).toMatchObject({ value: initial.value, revision: initial.revision })
+  })
+
+  it('applies both modes live through SettingsForms and keeps the selected account independent of the pool', async () => {
+    const gateway = await mockGateway({ status: 200, body: listingBody([requestOf().model]) })
+    const { ctx, entry, fiber, view } = await profile(gateway.url, { accounts: [], retryPolicy: { mode: 'always' } })
+    const execute = async (command: unknown) => {
+      expect(await invokeRemote(ctx, { namespace: 'opencodeGoAccounts', method: 'execute', args: { command } })).toBe('applied')
+    }
+    const run = async () => {
+      await expect.poll(() => ctx.llm.listProviders().map(row => row.id)).toContain(requestOf().provider)
+      gateway.pushCompletions({ events: textEvents })
+      await Array.fromAsync(ctx.llm.stream(requestOf({ sessionId: SessionId('mode-change') })))
+    }
+    for (const id of ['a', 'b']) await execute({ kind: 'add', id: id.repeat(32), name: id, key: 'test-' + id })
+    const ref = 'DSH_OPENCODE_GO_ACCOUNT_' + 'A'.repeat(32)
+    expect(view().value).toMatchObject({ accountMode: 'single', singleAccountId: 'a'.repeat(32) })
+    await run()
+    expect(ctx.llm.providerRetryPolicy(requestOf().provider)).toMatchObject({ mode: 'normal' })
+    await execute({ kind: 'set-account-mode', mode: 'smart' })
+    await execute({ kind: 'set-account-enabled', ref, value: false })
+    await run()
+    expect(ctx.llm.providerRetryPolicy(requestOf().provider)).toMatchObject({ mode: 'always' })
+    await execute({ kind: 'set-account-mode', mode: 'single' })
+    await run()
+    expect(gateway.headers.flatMap(row => row.authorization ?? [])).toEqual(['Bearer test-a', 'Bearer test-b', 'Bearer test-a'])
+    await execute({ kind: 'remove', ref })
+    await expect.poll(() => ctx.llm.listProviders()).toHaveLength(0)
+    await execute({ kind: 'select-single-account', ref: 'DSH_OPENCODE_GO_ACCOUNT_' + 'B'.repeat(32) })
+    await run()
+    expect(gateway.headers.at(-1)?.authorization).toBe('Bearer test-b')
+    expect(entry.fiber).toBe(fiber)
   })
 
   it('routes a prepared call to the only enabled account added after preparation', async () => {
@@ -1188,20 +1335,40 @@ describe('profile forms and live configuration', () => {
 
   it('declares the current host baseline and retains both published entry exports', async () => {
     const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'))
+    for (const version of ['24.22.3', '26.13.1', '26.15.1']) {
+      expect(satisfies(version, pkg.engines.node), `node@${version}`).toBe(true)
+    }
+    for (const version of ['22.19.0', '24.22.2', '25.0.0', '26.13.0']) {
+      expect(satisfies(version, pkg.engines.node), `node@${version}`).toBe(false)
+    }
     const ranges = { dsh: pkg.engines.dsh, ...pkg.peerDependencies }
     for (const [name, range] of Object.entries<string>(ranges)) {
       if (name !== 'dsh' && !name.startsWith('@deepseek-ai/dsh-')) continue
-      for (const includePrerelease of [true, false]) {
-        for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.1']) {
-          expect(satisfies(version, range, { includePrerelease }), `${name}@${version}`).toBe(true)
-        }
-        for (const version of ['0.2.2-rc.1', '0.2.2', '0.3.0-rc.0', '0.4.0-rc.1', '0.4.0']) {
-          expect(satisfies(version, range, { includePrerelease }), `${name}@${version}`).toBe(false)
-        }
+      // DSH includes prereleases in its engine check. npm peers use default semver rules.
+      const includePrerelease = name === 'dsh'
+      for (const version of [
+        '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0', '0.3.1',
+        '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-alpha.10', '0.4.0-beta.1', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.0', '0.4.1-alpha.1', '0.4.1-alpha.2', '0.4.1-rc.1', '0.4.1',
+      ]) {
+        expect(satisfies(version, range, { includePrerelease }), `${name}@${version}`).toBe(true)
       }
+      for (const version of ['0.2.2-rc.1', '0.2.2', '0.3.0-rc.0', '0.4.0-alpha.0', '0.5.0-alpha.1', '0.5.0', '1.0.0']) {
+        expect(satisfies(version, range, { includePrerelease }), `${name}@${version}`).toBe(false)
+      }
+      expect(satisfies('0.4.2-alpha.1', range, { includePrerelease }), name).toBe(includePrerelease)
     }
-    expect(satisfies('4.1.0', pkg.peerDependencies['@deepseek-ai/cordis'])).toBe(false)
-    expect(satisfies('4.2.0', pkg.peerDependencies['@deepseek-ai/cordis'])).toBe(true)
+    for (const version of ['4.2.0', '4.2.1', '4.2.2-alpha.3', '4.2.2-alpha.4', '4.2.2', '4.3.0', '4.3.1-alpha.1']) {
+      expect(satisfies(version, pkg.peerDependencies['@deepseek-ai/cordis']), `cordis@${version}`).toBe(true)
+    }
+    for (const version of ['4.1.0', '4.2.2-alpha.2', '4.3.0-alpha.1', '4.4.0']) {
+      expect(satisfies(version, pkg.peerDependencies['@deepseek-ai/cordis']), `cordis@${version}`).toBe(false)
+    }
+    for (const version of ['3.20.0', '3.20.1', '3.20.2-alpha.3', '3.20.2-alpha.4', '3.20.2', '3.21.0', '3.21.1-alpha.1']) {
+      expect(satisfies(version, pkg.peerDependencies['@deepseek-ai/schemastery']), `schemastery@${version}`).toBe(true)
+    }
+    for (const version of ['3.19.0', '3.20.2-alpha.2', '3.21.0-alpha.1', '3.22.0']) {
+      expect(satisfies(version, pkg.peerDependencies['@deepseek-ai/schemastery']), `schemastery@${version}`).toBe(false)
+    }
     for (const entry of ['.', './client']) {
       expect(pkg.exports[entry]).toMatchObject({ types: expect.stringMatching(/\.d\.ts$/), default: expect.stringMatching(/\.js$/) })
       expect((await readFile(new URL('../../' + pkg.exports[entry].default, import.meta.url))).byteLength).toBeGreaterThan(0)
@@ -1255,6 +1422,45 @@ describe("independent provider identity and durable continuation", () => {
       const plugin = await drain(ctx, { provider: route, model: 'deepseek-v4.1-flash', messages: [user()], sessionId: 'isolated-route' as never })
       expect(plugin).toContainEqual({ type: 'text-delta', index: 0, text: 'hello' })
       expect(gateway.headers.at(-1)?.['x-opencode-session']).toBe('isolated-route')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each([
+    { finish: 'stop', content: null, kind: 'error' },
+    { finish: 'stop', content: 'answer', kind: 'stop' },
+    { finish: 'stop', content: '已完成', kind: 'stop' },
+    { finish: 'length', content: null, kind: 'max-tokens' },
+    { finish: 'stop', content: '\u200b', kind: 'error' },
+    { finish: 'tool_calls', content: null, kind: 'error' },
+    { finish: 'tool_calls', content: ' \u2060\n', kind: 'error' },
+    { finish: 'tool_calls', content: '👩‍💻', kind: 'stop' },
+  ])('checks $finish after reasoning_content with content=$content', async ({ finish, content, kind }) => {
+    vi.stubEnv('OPENCODE_API_KEY', 'test-key')
+    const model = 'deepseek-v4.1-flash'
+    const gateway = await mockGateway({ status: 200, body: listingBody([model]) })
+    gateway.pushCompletions({ events: [
+      '{"choices":[{"delta":{"role":"assistant","reasoning_content":"think"},"index":0,"finish_reason":null}]}',
+      JSON.stringify({ choices: [{ delta: { content }, index: 0, finish_reason: finish }], usage: { prompt_tokens: 3, completion_tokens: 1 } }),
+      '[DONE]',
+    ] })
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    try {
+      apply(ctx, configOf(gateway.url))
+      const chunks = await drain(ctx, { provider: route, model, messages: [user()] })
+      const blocks = chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block)
+      expect(blocks).toContainEqual(expect.objectContaining({ type: 'reasoning', text: 'think' }))
+      if (content) expect(blocks).toContainEqual(expect.objectContaining({ type: 'text', text: content }))
+      else expect(blocks).toHaveLength(1)
+      expect(gateway.bodies).toHaveLength(1)
+      expect(chunks.filter(chunk => chunk.type === 'usage')).toMatchObject([{ usage: { totalTokens: 4 } }])
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: kind === 'error' ? { kind, failure: { code: 'EMPTY_RESPONSE' } } : { kind },
+        replayState: expect.any(Object),
+      })
     } finally {
       await ctx.fiber.dispose()
     }
@@ -1349,7 +1555,7 @@ describe("independent provider identity and durable continuation", () => {
     let livePolicy: OpencodeGo.OpencodeGoConfig['retryPolicy'] = {
       mode: 'normal',
       maxRetries: 5,
-      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+      retryableCodes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
       backoff: { initialDelayMs: 500, maxDelayMs: 30_000, jitterRatio: 0.1 },
     }
     const base = configOf('https://gateway.example/v1')

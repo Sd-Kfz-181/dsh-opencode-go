@@ -1,6 +1,6 @@
 import { clampPercent, historyMoney, historyNumber, resetInterval, windowTone, worstTone } from '../../shared/formatters.ts'
 import type { Context } from '@deepseek-ai/cordis'
-import { accountsOf, PROFILE_ENTRY_ID, USAGE_WINDOWS, type GoUsage, type OpencodeGoConfig } from '../../shared/contracts.ts'
+import { accountsOf, visibleAccounts, PROFILE_ENTRY_ID, USAGE_WINDOWS, type GoUsage, type OpencodeGoConfig } from '../../shared/contracts.ts'
 
 export type Locale = 'zh' | 'en'
 export type Scope = { sessionId?: string }
@@ -33,7 +33,7 @@ export interface AccountListItem {
 }
 export type ModelFilter = 'all' | 'on' | 'off'
 
-interface AccountRow {
+export interface AccountRow {
   id: string
   label: string
   active: boolean
@@ -41,7 +41,7 @@ interface AccountRow {
   state: 'configured' | 'unavailable' | 'unknown'
 }
 
-interface AccountDetails {
+export interface AccountDetails {
   state: AccountRow['state']
   stateLabel: string
   poolLabel: string
@@ -65,6 +65,8 @@ interface ConsoleSettingsData {
 }
 
 export interface ConsoleData {
+  accountMode: 'single' | 'smart'
+  accountModes: SelectOption[]
   scopeLabel: string
   scopeHint: string
   scopeLine: string
@@ -90,7 +92,7 @@ export interface ConsoleData {
   focusedAccountTitle: string
   accountsSummary: string
   accountRows: AccountRow[]
-  focusedAccount: AccountDetails | null
+  focusedAccount: AccountDetails
   focusedEnabled: boolean
   autoEnableNewModels: boolean
   modelFilter: ModelFilter
@@ -320,8 +322,11 @@ export function watchPanelInputs(
 
 export const COPY = {
   zh: {
+    modeLabel: '账号模式', single: '单账号', smart: '智能路由', singleUse: '所有会话使用',
+    singleHint: '所有会话和子智能体只用此账号。套餐用完后，可按 Console 的「使用余额」设置继续扣费。',
+    singleMissing: '请求已暂停，请选择账号', singleInactive: '未选用',
     accountsTab: '账号池', poolToggle: '启用此账号', poolDisabled: '已停用',
-    routeHint: '新会话和智能体按负载分配，已有会话尽量沿用原账号。',
+    routeHint: '优先使用剩余套餐额度。套餐都用完后，可按 Console 的「使用余额」设置继续扣费。',
     loadHint: (count: number, sessions: number) => `${count} 个请求进行中 · ${sessions} 个活跃会话`,
     loadCompact: (count: number, sessions: number) => `${count} 请求中 · ${sessions} 会话`,
     poolSummary: (ready: number, total: number) => `${ready}/${total} 个账号可用`,
@@ -359,7 +364,7 @@ export const COPY = {
     resetHours: (n: number) => `${n} 小时后重置`,
     resetDays: (n: number) => `${n} 天后重置`,
     resetDue: '即将重置', resetUnknown: '重置时间未知',
-    limited: '已限流', exhausted: '已用完', unavailable: '暂时无法读取额度',
+    limited: '已达套餐上限', exhausted: '已用完', unavailable: '暂时无法读取额度',
     missingCredential: '还没有可用的 API Key，请在下方添加账号',
     loading: '正在读取额度…', never: '尚未读取',
     defaultAccount: '默认账号', noAccounts: '还没有账号，先添加一个',
@@ -368,14 +373,14 @@ export const COPY = {
     quotaEmptyMessage: '切到「账号池」页添加 API Key 后，即可查看 5 小时、本周与本月额度。',
     refreshView: '刷新界面',
     addedRefresh: '账号已添加，点「刷新界面」查看详情',
-    addedRefreshMulti: '账号已添加，可在下拉中选择；点「刷新额度」或重开以显示多账号控件',
+    addedRefreshMulti: '账号已添加，可在账号列表中选择；点「刷新额度」或重开以显示多账号控件',
     accountsEmptyHint: '添加首个账号后即可查看额度或替换 Key。',
     keyWarning: 'API Key 只写入主机凭据服务，不会在页面回显；输入框本身是明文，请确保周围无人。',
-    added: '账号已添加', addedSelect: '账号已添加，可在下拉中选择切换',
+    added: '账号已添加', addedSelect: '账号已添加，可在账号列表中选择切换',
     addFailed: '添加账号失败，请检查名称与 Key 后重试',
     switched: '已切换账号', switchFailed: '切换失败，请重试',
     switchDisabled: '该账号已停用，请先启用后再用于本会话',
-    removed: '当前账号已删除', removeFailed: '删除账号失败，请刷新后重试',
+    removed: '当前账号已删除', removedRefresh: '当前账号已删除，点「刷新界面」查看空状态', removeFailed: '删除账号失败，请刷新后重试',
     toggled: '模型开关已更新', toggleFailed: '模型更新失败',
     allUpdated: '已更新当前筛选的模型', refreshStarted: '正在刷新…',
     quotaTab: '额度', modelsTab: '模型', settingsTab: '设置',
@@ -388,7 +393,7 @@ export const COPY = {
     settingsNetworkTitle: '网关与代理',
     settingsBaseUrl: 'Go 网关地址',
     settingsProxyUrl: '代理地址（可选）',
-    settingsProxyPlaceholder: '留空直连，支持 http:// / https:// / socks5://',
+    settingsProxyPlaceholder: '留空沿用宿主网络设置，支持 HTTP(S) / SOCKS5',
     settingsSaveNetwork: '保存网络设置',
     settingsSaved: '设置已保存',
     settingsSaveFailed: '设置保存失败，请稍后重试',
@@ -402,7 +407,6 @@ export const COPY = {
     scopeSession: '本会话账号',
     previewLabel: '预览账号',
     alreadyCurrent: '已经是当前账号',
-    editAccount: '选择要编辑的账号',
     accountConfigured: 'Key 已配置', accountMissing: '未配置 Key', accountUnknown: '状态未知',
     accountHint: '重命名、替换 Key 和删除在下方展开。',
     accountPoolIncluded: '已启用',
@@ -445,6 +449,7 @@ export const COPY = {
     usageErrorProxy: '代理配置不可用，请检查高级设置',
     usageErrorPermission: '当前凭据没有查看用量历史的权限',
     usageErrorUpstream: '官方控制台暂时不可用，请稍后重试',
+    usageErrorUnsupported: '用量历史仅支持 OpenCode 官方网关，当前账号使用了其他网关',
     usageErrorNetwork: '网络不可用，请检查连接后重试',
     usageErrorTimeout: '读取超时，请稍后重试',
     usageErrorInvalid: '官方返回的数据无法解析',
@@ -454,8 +459,11 @@ export const COPY = {
     usageGoAccounts: '去添加账号',
   },
   en: {
+    modeLabel: 'Account mode', single: 'Single account', smart: 'Smart routing', singleUse: 'Use for all sessions',
+    singleHint: 'All sessions and agents use this account. Enable “Use balance” in Console to pay for usage beyond the plan limit.',
+    singleMissing: 'Requests paused. Choose an account.', singleInactive: 'Not selected',
     accountsTab: 'Account pool', poolToggle: 'Enable this account', poolDisabled: 'Disabled',
-    routeHint: 'New sessions and agents share the load. Existing sessions keep their account when possible.',
+    routeHint: 'Accounts with plan allowance left go first. When all reach their limits, Console’s “Use balance” setting applies.',
     loadHint: (count: number, sessions: number) => `${count} in flight · ${sessions} active sessions`,
     loadCompact: (count: number, sessions: number) => `${count} active · ${sessions} sess`,
     poolSummary: (ready: number, total: number) => `${ready}/${total} accounts available`,
@@ -493,7 +501,7 @@ export const COPY = {
     resetHours: (n: number) => `resets in ${n} h`,
     resetDays: (n: number) => `resets in ${n} d`,
     resetDue: 'resets soon', resetUnknown: 'reset time unknown',
-    limited: 'rate limited', exhausted: 'exhausted', unavailable: 'Quota is unavailable right now',
+    limited: 'plan limit reached', exhausted: 'exhausted', unavailable: 'Quota is unavailable right now',
     missingCredential: 'No API key yet; add an account below',
     loading: 'Reading quota…', never: 'Not read yet',
     defaultAccount: 'Default account', noAccounts: 'No account yet; add one below',
@@ -502,14 +510,14 @@ export const COPY = {
     quotaEmptyMessage: 'Add an API key on the Account pool tab to see the 5-hour, weekly and monthly quota.',
     refreshView: 'Refresh view',
     addedRefresh: 'Account added; tap “Refresh view” for details',
-    addedRefreshMulti: 'Account added; pick it in the dropdown, or refresh quota for multi-account controls',
+    addedRefreshMulti: 'Account added; pick it in the account list, or refresh quota for multi-account controls',
     accountsEmptyHint: 'Add an account to view quota or replace keys.',
     keyWarning: 'The API key is written to the host credential service and is never echoed; the input itself is plain text.',
-    added: 'Account added', addedSelect: 'Account added; choose it in the dropdown to switch',
+    added: 'Account added', addedSelect: 'Account added; choose it in the account list to switch',
     addFailed: 'Could not add the account; check the name and key',
     switched: 'Account switched', switchFailed: 'Switch failed; try again',
-    switchDisabled: 'This account is disabled; enable it before using it in this session',
-    removed: 'Current account removed', removeFailed: 'Could not remove the account. Refresh and try again.',
+    switchDisabled: 'Account is disabled; enable it first',
+    removed: 'Current account removed', removedRefresh: 'Current account removed; tap “Refresh view” to update', removeFailed: 'Could not remove the account. Refresh and try again.',
     toggled: 'Model updated', toggleFailed: 'Could not update the model',
     allUpdated: 'Updated the currently filtered models', refreshStarted: 'Refreshing…',
     quotaTab: 'Quota', modelsTab: 'Models', settingsTab: 'Settings',
@@ -522,7 +530,7 @@ export const COPY = {
     settingsNetworkTitle: 'Gateway & proxy',
     settingsBaseUrl: 'Gateway URL',
     settingsProxyUrl: 'Proxy URL (optional)',
-    settingsProxyPlaceholder: 'Leave blank for direct; http://, https:// or socks5://',
+    settingsProxyPlaceholder: 'HTTP(S) or SOCKS5. Blank uses host networking.',
     settingsSaveNetwork: 'Save network',
     settingsSaved: 'Settings saved',
     settingsSaveFailed: 'Could not save settings; try again',
@@ -536,7 +544,6 @@ export const COPY = {
     scopeSession: 'Session account',
     previewLabel: 'Preview account',
     alreadyCurrent: 'Already the current account',
-    editAccount: 'Account to edit',
     accountConfigured: 'Key configured', accountMissing: 'No key', accountUnknown: 'State unknown',
     accountHint: 'Rename, replace key and remove are below.',
     accountPoolIncluded: 'Enabled',
@@ -579,6 +586,7 @@ export const COPY = {
     usageErrorProxy: 'The proxy is unavailable; check Advanced settings',
     usageErrorPermission: 'This credential cannot read usage history',
     usageErrorUpstream: 'The official console is unavailable; try again later',
+    usageErrorUnsupported: 'Usage history requires the official OpenCode gateway; this account uses another gateway',
     usageErrorNetwork: 'Network unavailable; check the connection and retry',
     usageErrorTimeout: 'The request timed out; try again later',
     usageErrorInvalid: 'The official response could not be parsed',
@@ -642,7 +650,8 @@ export function stripPayload(
 ): StripData {
   const t = COPY[locale]
   if (!cfg.showComposerQuota) return { text: null }
-  const accounts = accountsOf(cfg)
+  const accounts = visibleAccounts(cfg)
+  if (!ref && accounts.length) return { text: t.singleMissing, tone: 'warn' }
   if (accounts.length === 0) return { text: t.stripNoKey, tone: 'warn' }
   if (accounts.every(row => row.enabled === false)) return { text: t.poolDisabled, tone: 'warn' }
   const account = accounts.find(entry => entry.apiKeyEnv === ref)?.name?.trim() || t.defaultAccount

@@ -1,15 +1,20 @@
 import {
   type OpencodeGoConfig,
+  accountModeOf,
   DEFAULT_REQUEST_PREPARATION_TIMEOUT_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   isModelEnabled,
+  modelDefaultEffortOf,
   assertProxyURL,
-  defaultGoRetryPolicy,
+  effectiveContextWindow,
+  ownEntry,
+  resolveGoRetryPolicyInput,
 } from '../../shared/contracts.ts'
-import { nextCatalogMultiplierTransitionMs, resolveModelCatalogBadge, type CatalogBadge, type PriceMultiplier } from '../../shared/pricing.ts'
+import { isFreePrice, nextCatalogMultiplierTransitionMs, resolveModelCatalogBadge, type CatalogBadge, type PriceMultiplier } from '../../shared/pricing.ts'
 import { observe, OpencodeGoRequestExecutor, type OpencodeGoRequestExecutorOptions } from './request.ts'
 import {
   LlmError,
+  RETRY_CODE_CHOICES,
   resolveRetryPolicy,
   type ResolvedRetryPolicy,
   type GenerateOptions,
@@ -67,6 +72,8 @@ interface OpencodeGoAdapterOptions extends OpencodeGoRequestExecutorOptions {
 interface OpencodeGoModelSnapshot {
   config: OpencodeGoConfig
   model: DirectoryModel
+  /** Catalog window tightened by the per-model override for DSH metadata and compaction. */
+  contextWindow: number
 }
 
 interface OpencodeGoDispatchSnapshot extends OpencodeGoModelSnapshot {
@@ -132,6 +139,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
   }
 
   clearImageLimits(session: string): void { this.requestExecutor.imageLimits.clearSession(opencodeSessionValue(session)) }
+  drainSession(session: string): void { this.requestExecutor.inference.drainSession(opencodeSessionValue(session)) }
   closeSession(session: string): void {
     this.clearImageLimits(session)
     this.requestExecutor.inference.closeSession(opencodeSessionValue(session))
@@ -150,7 +158,16 @@ export class OpencodeGoAdapter extends LlmAdapter {
 
   override providerRetryPolicy(_provider: string): ResolvedRetryPolicy | undefined {
     const config = this.options.config()
-    return resolveRetryPolicy(config.retryPolicy ?? defaultGoRetryPolicy(), 'llm-opencode-go.retryPolicy')
+    const policy = resolveRetryPolicy(resolveGoRetryPolicyInput(config.retryPolicy), 'llm-opencode-go.retryPolicy')
+    if (accountModeOf(config) !== 'single') return policy
+    // DSH's "always" policy includes quota failures and has no exclusions.
+    // Keep retrying transient errors, but never schedule a retry on exhausted quota.
+    const codes = policy.mode === 'always' ? RETRY_CODE_CHOICES : policy.retryableCodes
+    const retryableCodes = Object.freeze(codes.filter(code => code !== 'QUOTA'))
+    return Object.freeze({
+      ...policy, mode: 'normal' as const, retryableCodes,
+      maxRetries: policy.mode === 'always' ? Number.MAX_SAFE_INTEGER : retryableCodes.length ? policy.maxRetries : 0,
+    })
   }
 
   override async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
@@ -200,7 +217,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
     signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
     const snapshot = await this.modelSnapshot(model, signal)
-    return this.modelInfo(snapshot.model)
+    return this.modelInfo(snapshot)
   }
 
   private async modelSnapshot(model: string, signal?: AbortSignal,
@@ -217,7 +234,10 @@ export class OpencodeGoAdapter extends LlmAdapter {
     if (resolved === undefined) {
       throw new LlmError(`opencode-go has no model "${model}"`, 'UNKNOWN_MODEL')
     }
-    return { config, model: resolved }
+    return {
+      config, model: resolved,
+      contextWindow: effectiveContextWindow(resolved.contextWindow, ownEntry(config.modelContextWindows, model)) ?? resolved.contextWindow,
+    }
   }
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<{
@@ -227,20 +247,27 @@ export class OpencodeGoAdapter extends LlmAdapter {
     assertGoProvider(provider)
     const snapshot = await this.modelSnapshot(model, signal)
     return {
-      model: this.modelInfo(snapshot.model),
+      model: this.modelInfo(snapshot),
       stream: options => this.dispatch(options, snapshot),
     }
   }
 
-  private modelInfo(model: DirectoryModel): LlmResolvedModelInfo {
+  private modelInfo(snapshot: OpencodeGoModelSnapshot): LlmResolvedModelInfo {
+    const { model, config } = snapshot
     const efforts = model.efforts.map(id => ({ id: ReasoningEffortId(id), name: id }))
+    const defaultEffort = modelDefaultEffortOf(model, config)
     return {
       provider: PROVIDER_ID,
       id: model.id,
       name: model.name,
       inputModalities: [...model.input],
-      context: { contextWindow: model.contextWindow },
-      ...efforts.length ? { reasoning: { efforts } } : {},
+      context: { contextWindow: snapshot.contextWindow },
+      ...efforts.length ? {
+        reasoning: {
+          efforts,
+          ...defaultEffort === undefined ? {} : { defaultEffort: ReasoningEffortId(defaultEffort) },
+        },
+      } : {},
     }
   }
 
@@ -273,7 +300,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
       const request = { ...options, signal: whole.signal }
       yield* this.streamGoAccounts(request, call, routeConfig, seq)
     } catch (error) {
-      if (error instanceof LlmError && error.code === 'AMBIGUOUS_DELIVERY') throw error
+      if (error instanceof LlmError && (error.code === 'AMBIGUOUS_DELIVERY' || error.code === 'STREAM_CLOSED')) throw error
       if (timeoutOf(whole.signal, 'LLM_REQUEST_TIMEOUT')) {
         throw new LlmError('opencode-go whole request timeout', 'TIMEOUT', { cause: error })
       }
@@ -291,37 +318,60 @@ export class OpencodeGoAdapter extends LlmAdapter {
     const gateway = accountGateway(snapshot.config)
     const { sessionAccount: session, routeSessionId } = snapshot
     const settle = !options.purpose
-    const pool = this.accountHealth.candidates(routeConfig, gateway)
+    if (accountModeOf(routeConfig) === 'single' && routeConfig.accounts.length
+      && !routeConfig.accounts.some(account => account.id === routeConfig.singleAccountId)) {
+      throw new LlmError('Select an account in OpenCode Go settings before sending a message', 'MISSING_CREDENTIAL')
+    }
+    // Free models and single-account calls never need to defer a key for paid usage.
+    const preferAllowance = accountModeOf(routeConfig) !== 'single' && !isFreePrice(snapshot.model.price)
+    const pool = this.accountHealth.candidates(routeConfig, gateway, preferAllowance)
     const { preferred, roster, ordered } = accountCandidates(routeConfig, session, pool)
+    let accountAttempt = 0
     const attemptedKeys = new Set<string>()
     let bestCooldown: GoCooldown | undefined
     let trace: AccountTrace | undefined
     let failure: AttemptFailure | undefined
 
+    const remaining = new Set(ordered)
+    const deferred = new Set<string>()
+    let usingDeferred = false
     const check = (ref: string, version?: number, fingerprint?: string, replay = false): void => {
       options.signal?.throwIfAborted()
       const current = this.options.config()
       assertGoNetwork(snapshot.config, current)
+      if (accountModeOf(current) !== accountModeOf(routeConfig)
+        || (accountModeOf(current) === 'single' && current.singleAccountId !== routeConfig.singleAccountId)) {
+        throw new LlmError('OpenCode Go routing changed; prepare the model call again', 'INVALID_PREPARED_CALL')
+      }
       if (session && session.revision > 0 && routeSessionId && !this.poolRouter.isSessionCurrent(routeSessionId, session.revision)) {
         throw new LlmError('OpenCode Go session account changed; prepare the model call again', 'INVALID_PREPARED_CALL')
       }
       const live = current.accounts.find(account => account.apiKeyEnv === ref)
       if (!live || roster.get(ref) !== live.id || !this.accountHealth.canRoute(current, ref)
         || version !== undefined && !this.accountHealth.isCurrent(ref, version)) throw new GoAttemptSkipped('missing')
-      const cooldown = this.accountHealth.poolCooldown(ref, gateway, Date.now(), fingerprint)
+      const now = Date.now()
+      const cooldown = this.accountHealth.cooldown(ref, gateway, now, fingerprint)
       if (cooldown) throw new GoAttemptSkipped({ cooldown })
       if (!replay && fingerprint && attemptedKeys.has(fingerprint)) throw new GoAttemptSkipped('duplicate')
+      // A full Go allowance can still be accepted by the gateway using Console balance.
+      if (!replay && preferAllowance && !usingDeferred && this.accountHealth.load.exhausted(ref, now)) {
+        throw new GoAttemptSkipped('deferred')
+      }
     }
 
-    const remaining = new Set(ordered)
-    while (remaining.size) {
-      // Other sessions may have reserved a fallback while this attempt was in progress.
-      const ref = remaining.size < ordered.length
-        ? this.accountHealth.load.order([...remaining])[0]! : remaining.values().next().value!
-      remaining.delete(ref)
+    while (remaining.size || deferred.size) {
+      usingDeferred = !remaining.size
+      const active = usingDeferred ? deferred : remaining
+      const ref = preferred && active.has(preferred)
+        ? preferred
+        : this.accountHealth.order([...active], gateway, Date.now(), preferAllowance)[0]!
+      active.delete(ref)
+      // A deferred binding gets its own attempt. Its actual rejection decides whether to rebind.
+      if (usingDeferred && ref === preferred) trace = undefined
       let usage: UsageChunk | undefined
       let billed = false
       let emitted = false
+      let outputStarted = false
       let announced = false
       const pendingBlocks: StreamChunk[] = []
       let fingerprint: string | undefined
@@ -330,7 +380,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
       let retry = false
       // Use the same instant for the cooldown and the gateway failure's retry deadline.
       const reject = (failure: LlmError['failure'], now: number): boolean => {
-        const reason = accountFallback({ failure, emitted, billed, aborted: options.signal?.aborted === true })
+        const reason = accountFallback({ failure, emitted: emitted || outputStarted, billed, aborted: options.signal?.aborted === true })
         if (!reason) return false
         const ttl = gatewayKeyRejectionTtlMs(failure)
         const current = this.options.config()
@@ -356,7 +406,8 @@ export class OpencodeGoAdapter extends LlmAdapter {
         for await (const chunk of this.requestExecutor.stream(options, {
           // Model limits are prepared, but credential lookup must use the roster that selected this ref.
           config: { ...snapshot.config, accounts: routeConfig.accounts, apiKeyEnv: ref },
-          model: snapshot.model, credentialVersion: candidateVersion, sessionId: snapshot.sessionId,
+          model: snapshot.model,
+          accountAttempt: ++accountAttempt, credentialVersion: candidateVersion, sessionId: snapshot.sessionId,
           checkApiKey: key => {
             fingerprint = credentialFingerprint(key)
             check(ref, candidateVersion, fingerprint)
@@ -367,6 +418,7 @@ export class OpencodeGoAdapter extends LlmAdapter {
             sent = true
             if (fingerprint !== undefined) attemptedKeys.add(fingerprint)
           },
+          onOutputStarted: () => { outputStarted = true },
         })) {
           options.signal?.throwIfAborted()
           if (chunk.type === 'usage') {
@@ -398,9 +450,14 @@ export class OpencodeGoAdapter extends LlmAdapter {
         }
         if (!retry) { yield* pendingBlocks; if (usage) yield usage; return }
       } catch (error) {
-        if (error instanceof LlmError && error.code === 'AMBIGUOUS_DELIVERY') throw error
+        if (error instanceof LlmError && (error.code === 'AMBIGUOUS_DELIVERY' || error.code === 'STREAM_CLOSED')) throw error
         options.signal?.throwIfAborted()
         if (error instanceof GoAttemptSkipped) {
+          if (error.reason === 'deferred') {
+            deferred.add(ref)
+            if (ref === preferred) trace ??= { fromRef: ref, reason: 'quota' }
+            continue
+          }
           if (typeof error.reason === 'object') bestCooldown = preferCooldown(bestCooldown, error.reason.cooldown)
           if (ref === preferred && error.reason !== 'duplicate') {
             trace ??= { fromRef: ref, reason: error.reason === 'missing' ? 'credential' : error.reason.cooldown.reason }

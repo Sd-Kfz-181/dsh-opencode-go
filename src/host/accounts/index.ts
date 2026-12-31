@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { TypertRemoteService, RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { requireHostOwner } from '../rpc-auth.ts'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { AccountCommand, GoSessionAccount, OpencodeGoConfig } from '../../shared/contracts.ts'
 import type { GoAccountHealth } from './health.ts'
@@ -47,12 +48,6 @@ export class GoAccountsService extends TypertRemoteService {
     return this.options.manager.readPool()
   }
 
-  readSession(sessionId: string): GoSessionAccount {
-    this.requireOwner()
-    const { ref, notice } = this.options.manager.sessionAccount(sessionId)
-    return { ref, ...(notice ? { notice } : {}) }
-  }
-
   followSession(sessionId: string, signal: AbortSignal): AsyncIterable<GoSessionAccount> {
     this.requireOwner()
     return sessionStream(this.options.manager, sessionId, AbortSignal.any([signal, this.lifetime.signal]))
@@ -64,8 +59,6 @@ export class GoAccountsService extends TypertRemoteService {
   }
 
   private requireOwner(): void {
-    if (this.ctx.invocation?.peer.principal.kind !== 'owner') {
-      throw new RemoteError('gateway/bad-request', 'OpenCode Go account access requires the host owner', {})
-    }
+    requireHostOwner(this.ctx, 'OpenCode Go account access requires the host owner')
   }
 }

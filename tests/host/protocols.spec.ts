@@ -1,4 +1,5 @@
 import LlmRuntime, { createAssistantMessage, createUserMessage, createToolResultMessage, ReasoningEffortId, ToolCallId, type GenerateOptions, type StreamChunk, BlockAssembler, userAgent } from '@deepseek-ai/dsh-llm'
+import { AssistantStreamAccumulator } from '@deepseek-ai/dsh-llm/assistant-stream'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AI, Message } from '@opencode/ai'
@@ -25,7 +26,7 @@ const anthropicEvents = (id: string) => [
 
 describe('reasoning declarations', () => {
   it.each([
-    { supported: true }, { supported: true, toggle: true }, { supported: true, budget: { min: 1024 } },
+    { supported: true }, { supported: false, toggle: true }, { supported: true, budget: { min: 1024 } },
     { supported: false, effort: ['low'] },
   ])('does not synthesize levels for %j', reasoning => {
     expect(parsed(modelEntry({ family: 'deepseek', capabilities: { reasoning } })).efforts).toEqual([])
@@ -34,10 +35,61 @@ describe('reasoning declarations', () => {
     const reasoning = { supported: true, effort: ['none', 'future', null, 'low', '', 'future'], budget: {}, toggle: true }
     expect(parsed(modelEntry({ capabilities: { reasoning } })).efforts).toEqual(['none', 'future', 'low'])
   })
+  it('exposes off for any chat-completions model with reasoning.toggle === true unless none is declared', () => {
+    const flashFast = parsed(modelEntry({
+      family: 'deepseek-flash-fast',
+      capabilities: { reasoning: { supported: true, toggle: true, effort: ['low', 'high', 'max'] } },
+    }))
+    const longcat = parsed(modelEntry({
+      family: 'longcat',
+      capabilities: { reasoning: { supported: true, toggle: true } },
+    }))
+    expect(flashFast.efforts).toEqual(['off', 'low', 'high', 'max'])
+    expect(longcat.efforts).toEqual(['off'])
+  })
 })
 
 describe('reasoning through Harness and SDK', () => {
   afterEach(closeMockGateways)
+
+  it.each([
+    { id: 'deepseek-v4.1-flash-fast', family: 'deepseek-flash-fast', levels: ['low', 'high', 'max'] },
+    { id: 'longcat-2.5', family: 'longcat', levels: [] as string[] },
+  ])('sends thinking disabled for %s with effort off and session-title on chat-completions', async ({ id, family, levels }) => {
+    const gateway = await mockGateway({ status: 200, body: modelsDocument({ [id]: modelEntry({
+      family,
+      capabilities: { reasoning: { supported: true, toggle: true, ...(levels.length ? { effort: levels } : {}) } },
+    }) }) })
+    const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url), resolveApiKey: async () => 'key' })
+    try {
+      const info = await adapter.resolveModel('dsh-opencode-go', id)
+      expect(info.reasoning?.efforts.map(level => level.id)).toEqual(['off', ...levels])
+
+      gateway.pushCompletions({ events: textEvents })
+      const offChunks = await drain(adapter.stream(requestOf({ model: id, reasoningEffort: ReasoningEffortId('off') })))
+      expect(offChunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(gateway.paths.at(-1)).toBe('/chat/completions')
+      expect(gateway.bodies.at(-1)).toMatchObject({ thinking: { type: 'disabled' } })
+      expect(gateway.bodies.at(-1)).not.toHaveProperty('reasoning_effort')
+
+      gateway.pushCompletions({ events: textEvents })
+      const titleChunks = await drain(adapter.stream(requestOf({ model: id, purpose: 'session-title', maxTokens: 64 })))
+      expect(titleChunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(gateway.paths.at(-1)).toBe('/chat/completions')
+      expect(gateway.bodies.at(-1)).toMatchObject({ max_tokens: 64, thinking: { type: 'disabled' } })
+      expect(gateway.bodies.at(-1)).not.toHaveProperty('reasoning_effort')
+
+      if (levels.length) {
+        gateway.pushCompletions({ events: textEvents })
+        await drain(adapter.stream(requestOf({ model: id, reasoningEffort: ReasoningEffortId('high') })))
+        expect(gateway.bodies.at(-1)).toHaveProperty('reasoning_effort', 'high')
+        expect(gateway.bodies.at(-1)).not.toHaveProperty('thinking')
+      } else {
+        await expect(drain(adapter.stream(requestOf({ model: id, reasoningEffort: ReasoningEffortId('high') }))))
+          .rejects.toMatchObject({ code: 'UNSUPPORTED_REASONING_EFFORT' })
+      }
+    } finally { await adapter.dispose() }
+  })
 
   it.each(['claude-haiku-5-5', 'qwen4-max', 'minimax-m3'])('uses the native Messages switch for %s without leaking effort defaults', async model => {
     const levels = model === 'minimax-m3' ? [] : ['low', 'high', 'xhigh']
@@ -412,6 +464,39 @@ describe('declared Responses routing', () => {
     },
   )
 
+  it.each(['responses', 'compatible-responses'])('clamps near-full context output budget to the 16-token Responses minimum on %s', async protocol => {
+    const model = 'near-full-responses'
+    const gateway = await mockGateway({ status: 200, body: modelsDocument({ [model]: modelEntry({
+      api: protocolEntry(protocol), limit: { context: 4096, output: 131072 },
+    }) }) })
+    const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url), resolveApiKey: async () => 'fixture-key' })
+    try {
+      gateway.pushCompletions({ events: responsesEvents() })
+      const ok = await drain(adapter.stream(request({ model })))
+      expect(ok.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(gateway.bodies[0]).toMatchObject({ max_output_tokens: 16 })
+
+      gateway.pushCompletions({ status: 400, body: JSON.stringify({
+        error: { code: 'context_length_exceeded', message: 'Your input exceeds the context window of this model.' },
+      }) })
+      const overflow = await drain(adapter.stream(request({ model })))
+      expect(gateway.bodies[1]).toMatchObject({ max_output_tokens: 16 })
+      expect(overflow.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } } })
+    } finally { await adapter.dispose() }
+  })
+
+  it.each(['responses', 'compatible-responses'])('rejects a non-title cap below the Responses protocol minimum before generation on %s', async protocol => {
+    const model = 'tiny-responses'
+    const gateway = await mockGateway({ status: 200, body: modelsDocument({ [model]: modelEntry({
+      api: protocolEntry(protocol),
+    }) }) })
+    const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url), resolveApiKey: async () => 'fixture-key' })
+    try {
+      await expect(drain(adapter.stream(request({ model, maxTokens: 8 }))))
+        .rejects.toMatchObject({ code: 'INVALID_REQUEST' })
+      expect(gateway.bodies).toHaveLength(0)
+    } finally { await adapter.dispose() }
+  })
   it('routes a chat-declared model to Responses only while the override is set', async () => {
     // The listing declares Chat Completions, exactly like deepseek-v4.1-flash today.
     const body = modelsDocument({ [RESPONSES_OVERRIDE_MODEL]: modelEntry() })
@@ -600,6 +685,90 @@ describe("Google transport and replay", () => {
     expect(chunks.at(-1)).toMatchObject({ reason: { kind: 'stop' } })
   })
 
+  it('produces lossless JSON chunks and replays signatures for Google Interactions tool calls', async () => {
+    const api = { ...protocolEntry('generate-content'), ...protocolEntry('interactions') }
+    const gateway = await mockGateway({ status: 200, body: modelsDocument({
+      [id]: modelEntry({ api, recommended_api: 'interactions', capabilities: { reasoning: { supported: true, effort: ['low', 'medium', 'high'] } } }),
+    }) })
+    const adapter = new OpencodeGoAdapter({ config: () => configOf(gateway.url), resolveApiKey: async () => 'key' })
+    adapters.push(adapter)
+    const thoughtSig = Buffer.from('interactions-thought-signature').toString('base64')
+    const call1 = ToolCallId('call-read-1')
+    const call2 = ToolCallId('call-read-2')
+    gateway.pushCompletions({ events: [
+      { event_type: 'step.start', index: 0, step: { type: 'thought' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'thought_summary', content: { type: 'text', text: 'checking files' } } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'thought_signature', signature: thoughtSig } },
+      { event_type: 'step.stop', index: 0 },
+      { event_type: 'step.start', index: 1, step: { type: 'function_call', id: call1, name: 'read_file', arguments: { path: 'a.ts' } } },
+      { event_type: 'step.stop', index: 1 },
+      { event_type: 'step.start', index: 2, step: { type: 'function_call', id: call2, name: 'read_file', arguments: { path: 'b.ts' } } },
+      { event_type: 'step.stop', index: 2 },
+      {
+        event_type: 'interaction.completed',
+        interaction: {
+          id: 'inter-1',
+          status: 'requires_action',
+          usage: { total_input_tokens: 20, total_output_tokens: 10, total_thought_tokens: 4, total_tokens: 34 },
+        },
+      },
+    ].map(event => JSON.stringify(event)) })
+
+    const baseRequest = requestOf({
+      model: id,
+      reasoningEffort: ReasoningEffortId('low'),
+      tools: [{ name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }],
+    })
+    const accumulator = new AssistantStreamAccumulator()
+    const assembler = new BlockAssembler()
+    let time = 1
+    for await (const chunk of adapter.stream(baseRequest)) {
+      accumulator.push({ time: time++, chunk })
+      assembler.push(chunk)
+    }
+    expect(assembler.finish).toEqual({ kind: 'tool-calls' })
+    const replayBlocks = assembler.replayState?.blocks as Record<string, unknown>[]
+    expect(replayBlocks).toEqual([
+      { type: 'reasoning', native: { google: { interactionSignature: thoughtSig } } },
+      { type: 'tool-call' },
+      { type: 'tool-call' },
+    ])
+
+    const assistant = assembler.message({
+      kind: 'model', provider: baseRequest.provider as never, model: id,
+      replayState: assembler.replayState,
+    })
+    gateway.pushCompletions({ events: [
+      { event_type: 'step.start', index: 0, step: { type: 'thought' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'thought_summary', content: { type: 'text', text: 'unsigned thought' } } },
+      { event_type: 'step.stop', index: 0 },
+      { event_type: 'step.start', index: 1, step: { type: 'model_output' } },
+      { event_type: 'step.delta', index: 1, delta: { type: 'text', text: 'all done' } },
+      { event_type: 'step.stop', index: 1 },
+      { event_type: 'interaction.completed', interaction: { id: 'inter-2', status: 'completed' } },
+    ].map(event => JSON.stringify(event)) })
+
+    const followUpAccumulator = new AssistantStreamAccumulator()
+    const followUpChunks: StreamChunk[] = []
+    for await (const chunk of adapter.stream({
+      ...baseRequest,
+      messages: [
+        ...baseRequest.messages,
+        assistant,
+        createToolResultMessage({ callId: call1, content: [{ type: 'text', text: 'file a' }], isError: false }),
+        createToolResultMessage({ callId: call2, content: [{ type: 'text', text: 'file b' }], isError: false }),
+      ],
+    })) {
+      followUpAccumulator.push({ time: time++, chunk })
+      followUpChunks.push(chunk)
+    }
+    expect(followUpChunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    const replayedInput = gateway.bodies[1]?.input as Record<string, unknown>[]
+    expect(replayedInput).toContainEqual({ type: 'thought', signature: thoughtSig, summary: [{ type: 'text', text: 'checking files' }] })
+    expect(replayedInput).toContainEqual({ type: 'function_call', id: call1, name: 'read_file', arguments: { path: 'a.ts' } })
+    expect(replayedInput).toContainEqual({ type: 'function_call', id: call2, name: 'read_file', arguments: { path: 'b.ts' } })
+  })
+
   it('uses declared Google effort levels for a new alias instead of an SDK-invented token budget', async () => {
     const modelId = 'new-google-effort-alias'
     const gateway = await mockGateway({ status: 200, body: modelsDocument({ [modelId]: modelEntry({ api: protocolEntry('generate-content'),
@@ -664,8 +833,13 @@ describe("Google transport and replay", () => {
       }] }, finishReason: 'STOP' }],
       usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 },
     })] })
+    const accumulator = new AssistantStreamAccumulator()
     const assembler = new BlockAssembler()
-    for await (const chunk of adapter.stream(options)) assembler.push(chunk)
+    let time = 1
+    for await (const chunk of adapter.stream(options)) {
+      accumulator.push({ time: time++, chunk })
+      assembler.push(chunk)
+    }
     expect(assembler.finish.kind).toBe('tool-calls')
     const assistant = JSON.parse(JSON.stringify(assembler.message({
       kind: 'model', provider: options.provider as never, model: id,
@@ -689,7 +863,7 @@ describe("Google transport and replay", () => {
     { label: 'two signed text parts in one chunk', chunks: [[signedA, signedB]], expected: [signedA, signedB] },
     { label: 'signed then unsigned parts', chunks: [[signedA, unsigned]], expected: [signedA, unsigned] },
     { label: 'unsigned then signed parts', chunks: [[unsigned, signedB]], expected: [unsigned, signedB] },
-    { label: 'two signed thinking parts',
+    { label: 'two signed thinking parts', reasoningOnly: true,
       chunks: [[{ ...signedA, thought: true }, { ...signedB, thought: true }]],
       expected: [{ ...signedA, thought: true }, { ...signedB, thought: true }] },
     { label: 'a separate signature-only text part', chunks: [[signedA, emptySigned]], expected: [signedA, emptySigned] },
@@ -701,7 +875,7 @@ describe("Google transport and replay", () => {
       expected: [{ text: signedA.text + unsigned.text, thoughtSignature: signatureA }] },
     { label: 'a final empty delta carrying the current part signature', chunks: [[unsigned], [emptySigned]],
       expected: [{ text: unsigned.text, thoughtSignature: signatureB }] },
-  ])('preserves Google part signatures through assembled, JSON-restored history: $label', async ({ chunks: partsByChunk, expected }) => {
+  ])('preserves Google part signatures through assembled, JSON-restored history: $label', async ({ chunks: partsByChunk, expected, reasoningOnly }) => {
     const { adapter, gateway, options } = await setup()
     gateway.pushCompletions({ events: partsByChunk.map((parts, index) => JSON.stringify({
       candidates: [{ content: { role: 'model', parts },
@@ -709,9 +883,16 @@ describe("Google transport and replay", () => {
       }],
       ...index === partsByChunk.length - 1 ? { usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 } } : {},
     })) })
+    const accumulator = new AssistantStreamAccumulator()
     const assembler = new BlockAssembler()
-    for await (const chunk of adapter.stream(options)) assembler.push(chunk)
-    expect(assembler.finish.kind).toBe('stop')
+    let time = 1
+    for await (const chunk of adapter.stream(options)) {
+      accumulator.push({ time: time++, chunk })
+      assembler.push(chunk)
+    }
+    expect(assembler.finish).toMatchObject(reasoningOnly
+      ? { kind: 'error', failure: { code: 'EMPTY_RESPONSE' } }
+      : { kind: 'stop' })
     const assistant = JSON.parse(JSON.stringify(assembler.message({
       kind: 'model', provider: options.provider as never, model: id,
       replayState: assembler.replayState,

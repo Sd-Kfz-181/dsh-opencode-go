@@ -40,6 +40,76 @@ it('checks the live backoff floor and preserves custom retry codes through indep
   ])
 })
 
+it('unsets proxyURL when cleared with an empty base and ignores whitespace-only no-ops', () => {
+  const customProxy: ConfigFormSnapshot<OpencodeGoSettings> = {
+    status: 'ready', writable: true, revision: 1,
+    base: { proxyURL: '' },
+    user: { proxyURL: 'http://127.0.0.1:7890' },
+    value: { proxyURL: 'http://127.0.0.1:7890' },
+  }
+  const cleared = editDraft(new Map(), 'proxyURL', { kind: 'text', text: '' })
+  const clearPlan = planDraft(customProxy, cleared)
+  expect(clearPlan.ops).toEqual([{ op: 'unset', path: ['proxyURL'] }])
+  expect(clearPlan.fields.proxyURL).toMatchObject({ text: '', invalid: false, overridden: false })
+  expect(clearPlan.dirty).toBe(true)
+
+  const emptyBase: ConfigFormSnapshot<OpencodeGoSettings> = {
+    status: 'ready', writable: true, revision: 1,
+    base: { proxyURL: '' },
+    user: {},
+    value: { proxyURL: '' },
+  }
+  const spaces = editDraft(new Map(), 'proxyURL', { kind: 'text', text: '   ' })
+  const spacePlan = planDraft(emptyBase, spaces)
+  expect(spacePlan.ops).toEqual([])
+  expect(spacePlan.fields.proxyURL).toMatchObject({ invalid: false, overridden: false })
+  expect(spacePlan.dirty).toBe(false)
+})
+
+it('toggles STREAM_CLOSED inside retryableCodes, restores default order on re-enable, and blocks empty retryableCodes', () => {
+  const defaultSnapshot: ConfigFormSnapshot<OpencodeGoSettings> = {
+    status: 'ready', writable: true, revision: 1, user: {}, base: {}, value: {},
+  }
+  const disabledDraft = editDraft(new Map(), 'retryStreamClosed', { kind: 'text', text: 'false' })
+  const disabledPlan = planDraft(defaultSnapshot, disabledDraft)
+  expect(disabledPlan.dirty).toBe(true)
+  expect(disabledPlan.invalid).toBe(false)
+  expect(disabledPlan.fields.retryStreamClosed).toMatchObject({ text: 'false', overridden: true, invalid: false })
+  expect(disabledPlan.ops).toEqual([{ op: 'set', path: ['retryPolicy'], value: {
+    mode: 'normal',
+    maxRetries: 10,
+    retryableCodes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+    backoff: { initialDelayMs: 2_000, maxDelayMs: 10_000, jitterRatio: 0.2 },
+  } }])
+
+  const storedDisabledSnapshot: ConfigFormSnapshot<OpencodeGoSettings> = {
+    status: 'ready', writable: true, revision: 2, base: {},
+    user: { retryPolicy: (disabledPlan.ops[0] as { value: OpencodeGoSettings['retryPolicy'] }).value },
+    value: { retryPolicy: (disabledPlan.ops[0] as { value: OpencodeGoSettings['retryPolicy'] }).value },
+  }
+  const reenabledDraft = editDraft(new Map(), 'retryStreamClosed', { kind: 'text', text: 'true' })
+  const reenabledPlan = planDraft(storedDisabledSnapshot, reenabledDraft)
+  expect(reenabledPlan.dirty).toBe(true)
+  expect(reenabledPlan.invalid).toBe(false)
+  expect(reenabledPlan.ops).toEqual([{ op: 'unset', path: ['retryPolicy'] }])
+
+  const customWithStreamClosed = editDraft(new Map(), 'retryStreamClosed', { kind: 'text', text: 'true' })
+  expect(planDraft(snapshot, customWithStreamClosed).ops).toEqual([{ op: 'set', path: ['retryPolicy'], value: {
+    mode: 'normal',
+    maxRetries: 10,
+    retryableCodes: ['RATE_LIMIT', 'STREAM_CLOSED'],
+    backoff: { initialDelayMs: 75, maxDelayMs: 1_000, jitterRatio: 0.3 },
+  } }])
+
+  const soleStreamClosedSnapshot: ConfigFormSnapshot<OpencodeGoSettings> = {
+    status: 'ready', writable: true, revision: 1, user: {}, base: {},
+    value: { retryPolicy: { mode: 'normal', retryableCodes: ['STREAM_CLOSED'] } },
+  }
+  const emptyPlan = planDraft(soleStreamClosedSnapshot, disabledDraft)
+  expect(emptyPlan.invalid).toBe(true)
+  expect(emptyPlan.fields.retryStreamClosed.invalid).toBe(true)
+  expect(emptyPlan.ops).toEqual([])
+})
 it('stages the experimental protocol override as a nested map and clears it for auto', () => {
   const responses = editDraft(new Map(), 'protocolOverrides', { kind: 'text', text: 'responses' })
   expect(planDraft(snapshot, responses).ops).toEqual([

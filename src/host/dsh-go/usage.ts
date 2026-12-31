@@ -5,7 +5,7 @@ import type { GoAnalyticsService } from '../analytics.ts'
 import type { OpencodeGoConfig } from '../config.ts'
 import {
   previewRefOf,
-  accountsOf,
+  visibleAccounts,
   type AnalyticsDayRow,
   type AnalyticsFailureReason,
   type AnalyticsRange,
@@ -173,7 +173,7 @@ function errorText(reason: UsageError, locale: Locale): string {
     case 'network': return t.usageErrorNetwork
     case 'timeout': return t.usageErrorTimeout
     case 'invalid-response': return t.usageErrorInvalid
-    case 'unsupported-gateway': return t.usageErrorUpstream
+    case 'unsupported-gateway': return t.usageErrorUnsupported
     default: return t.usageErrorUnknown
   }
 }
@@ -193,7 +193,7 @@ export function installDshGoUsage(ctx: Context, options: PanelOptions): void {
     }
     const activeRef = (scope: Scope): string => sessionRef(scope) ?? previewRefOf(config())
     const selectedAccount = (scope: Scope) => {
-      const accounts = accountsOf(config())
+      const accounts = visibleAccounts(config())
       const state = stateFor(scope)
       const explicit = state.accountId ? accounts.find(account => account.id === state.accountId) : undefined
       if (explicit) return explicit
@@ -229,7 +229,7 @@ export function installDshGoUsage(ctx: Context, options: PanelOptions): void {
     function build(scope: Scope, locale: Locale): UsageData {
       const t = COPY[locale]
       const state = stateFor(scope)
-      const accounts = accountsOf(config())
+      const accounts = visibleAccounts(config())
       const selected = selectedAccount(scope)
       const cached = selected && history.get(cacheKey(selected.apiKeyEnv, state.range))
       const report = cached?.value
@@ -238,7 +238,7 @@ export function installDshGoUsage(ctx: Context, options: PanelOptions): void {
       const loading = !missing && (!!cached?.pending || (!report && !error))
       const empty = !missing && !loading && !error && (!report || report.totals.requests === '0')
       const accountOptions: SelectOption[] = accounts.map(account => {
-        const name = account.name?.trim() || t.defaultAccount
+        const name = cleanAccountName(account.name ?? '') || t.defaultAccount
         return {
           label: account.enabled === false ? `${name} (${t.poolDisabled})` : name,
           value: account.id,
@@ -285,7 +285,7 @@ export function installDshGoUsage(ctx: Context, options: PanelOptions): void {
         noticeStyle: noticeStyle(noticeColor),
         accountId: selected ? selected.id : '',
         accountOptions,
-        accountLabel: selected?.name?.trim() || t.defaultAccount,
+        accountLabel: cleanAccountName(selected?.name ?? '') || t.defaultAccount,
         range: state.range,
         rangeOptions,
         totals,
@@ -297,7 +297,7 @@ export function installDshGoUsage(ctx: Context, options: PanelOptions): void {
     }
 
     const view = (_scope: unknown, caps?: Caps): PanelView<UsageAction> => {
-      const count = accountsOf(config()).length
+      const count = visibleAccounts(config()).length
       const t = COPY[language(caps?.locale)]
       if (count === 0) {
         return {
@@ -387,7 +387,7 @@ export function installDshGoUsage(ctx: Context, options: PanelOptions): void {
       'usage-account': (scope, event) => {
         const state = stateFor(scope)
         const id = eventString(event, 'value')
-        if (id && accountsOf(config()).some(account => account.id === id)) state.accountId = id
+        if (id && visibleAccounts(config()).some(account => account.id === id)) state.accountId = id
         refresh(scope)
       },
       'usage-range': (scope, event) => {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
+import { normalizeApiKey } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-settings'
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { GoAccountManager } from '../accounts/index.ts'
@@ -9,13 +10,14 @@ import { assertBaseURL, type OpencodeGoConfig } from '../config.ts'
 import { diagnosticURL } from '../redaction.ts'
 import {
   previewRefOf,
-  accountsOf,
+  accountModeOf, visibleAccounts,
   assertProxyURL,
   autoEnableModelOps,
   isModelEnabled,
   PROFILE_ENTRY_ID,
   type GoModelCatalog,
   type GoUsage,
+  type SettingsWriteResult,
 } from '../../shared/contracts.ts'
 import { poolAveragePercents } from '../../shared/formatters.ts'
 import { accountData, consoleViews, modelData, modelPage, type ConsoleAction, type ModelState } from './console-views.ts'
@@ -115,7 +117,7 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
     }
     const activeRef = (scope: Scope): string => sessionFor(scope)?.ref ?? previewRefOf(config())
 
-    const accountForId = (id: string) => accountsOf(config()).find(account => account.id === id)
+    const accountForId = (id: string) => visibleAccounts(config()).find(account => account.id === id)
     const poolStatus = (): PoolStatus => {
       try { return options.accountManager.readPool() } catch {
         return { accounts: [], eligibleRefs: [], configuredCount: 0, ready: false, coolingRefs: [], loads: [] }
@@ -157,9 +159,9 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
       ttl: MODEL_TTL_MS, now, notify,
       failure: (_error, previous) => ({ value: previous.value, at: now(), error: true }),
     })
-    const readQuota = (ref: string, force = false) => quotas.load(ref, force, () => usage.readAccount(ref))
+    const readQuota = (ref: string, force = false) => ref ? quotas.load(ref, force, () => usage.readAccount(ref)) : undefined
     const eligiblePoolRefs = (): string[] => {
-      const accountRefs = new Set(accountsOf(config()).map(account => account.apiKeyEnv))
+      const accountRefs = new Set(visibleAccounts(config()).map(account => account.apiKeyEnv))
       return [...new Set(poolStatus().eligibleRefs.filter(ref => accountRefs.has(ref)))]
     }
     const readScopeQuota = (scope: Scope, force = false) => {
@@ -176,7 +178,7 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
     let quotaTimer: ReturnType<typeof setInterval> | undefined
     const interestedRefs = (): Set<string> => {
       const refs = new Set<string>()
-      if (accountsOf(config()).length === 0) return refs
+      if (visibleAccounts(config()).length === 0) return refs
       let anyConsoleOpen = false
       for (const listener of listeners) {
         if (!listener.consoleOpen) continue
@@ -229,13 +231,15 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
       const cfg = config()
       const session = sessionFor(scope)
       const ref = session?.ref ?? previewRefOf(cfg)
-      const accounts = accountsOf(cfg)
+      const accounts = visibleAccounts(cfg)
+      const accountMode = accountModeOf(cfg)
+      const single = accountMode === 'single'
       const pool = poolStatus()
       const {
         rows, activeRow, focused, details, accountList,
         eligibleRefs, readyCount, poolSummaryTag, poolSummaryTone, poolReadyValue, poolLoadValue,
-      } = accountData(accounts, ref, state.accountId, pool, t)
-      if (state.accountId !== focused?.id) state.rename = undefined
+      } = accountData(accounts, ref, state.accountId, pool, t, single)
+      if (state.accountId !== focused?.id || state.rename === focused?.label) state.rename = undefined
       state.accountId = focused?.id
       const enabledRows = rows.filter(row => row.enabled)
       const previewAccount = enabledRows.find(row => row.id === state.previewId)
@@ -276,8 +280,8 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
       const quotaNotice = [fallbackNotice, error || state.quotaNotice || updatedText(preview?.at ?? 0, locale, currentNow)]
         .filter(Boolean).join(' · ')
       const quotaNoticeColor = failure ? 'amber' : state.quotaNotice ? 'green' : fallbackNotice ? 'amber' : 'gray'
-      const scopeLabel = session?.ref ? t.scopeSession : t.accountsTab
-      const scopeHint = t.routeHint
+      const scopeLabel = single ? t.single : session?.ref ? t.scopeSession : t.accountsTab
+      const scopeHint = single ? ref ? t.singleHint : t.singleMissing : t.routeHint
       const settingsFields = consoleOpen ? {
         settings: {
           enabled: cfg.enabled !== false,
@@ -292,12 +296,14 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
         proxyCredentialHint: hasProxyCredentials(cfg.proxyURL) ? t.settingsProxyRedacted : '',
       } : {}
       return {
+        accountMode,
+        accountModes: [{ label: t.single, value: 'single' }, { label: t.smart, value: 'smart' }],
         scopeLabel,
         scopeHint,
         scopeLine: `${scopeLabel} · ${scopeHint}`,
-        accountLabel: activeRow?.label ?? t.defaultAccount,
-        poolSummaryTag,
-        poolSummaryTone,
+        accountLabel: activeRow?.label ?? (single && rows.length ? t.singleMissing : t.defaultAccount),
+        poolSummaryTag: single ? t.single : poolSummaryTag,
+        poolSummaryTone: single ? readyCount ? 'good' : 'muted' : poolSummaryTone,
         poolReadyValue,
         poolLoadValue,
         poolLoadCaption: t.poolLoadCaption,
@@ -317,7 +323,7 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
         accountList,
         focusedAccountId: focused?.id ?? '',
         focusedAccountTitle: focused?.label ?? t.accountDetails,
-        accountsSummary: rows.length === 0 ? t.noAccounts : t.poolSummary(readyCount, rows.length),
+        accountsSummary: rows.length === 0 ? t.noAccounts : single ? scopeHint : t.poolSummary(readyCount, rows.length),
         accountRows: rows,
         focusedAccount: details,
         focusedEnabled: focused?.enabled === true,
@@ -356,14 +362,15 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
             state.accountId = undefined
             state.previewId = undefined
             state.rename = undefined
-            const remaining = accountsOf(config()).filter(entry => entry.apiKeyEnv !== account.apiKeyEnv)
+            const remaining = visibleAccounts(config()).filter(entry => entry.apiKeyEnv !== account.apiKeyEnv)
             const ref = activeRef(scope)
             const nextFocused = remaining.find(entry => entry.apiKeyEnv === ref) ?? remaining[0]
             const nextRename = nextFocused
               ? (cleanAccountName(nextFocused.name) || COPY[locale].defaultAccount)
               : ''
-            const { patch } = publishAccountNotice(scope, t.removed, 'green')
-            void readQuota(activeRef(scope), true)
+            const noticeText = remaining.length === 0 ? t.removedRefresh : t.removed
+            const { patch } = publishAccountNotice(scope, noticeText, 'green')
+            if (nextFocused) void readQuota(nextFocused.apiKeyEnv, true)
             syncQuotaTimer()
             return [
               { type: 'patch', data: { ...patch, form: { rename: nextRename, key: '' } } },
@@ -379,7 +386,7 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
       const state = stateFor(scope)
       const t = COPY[language(event.locale)]
       const account = preview && !state.previewId
-        ? accountsOf(config()).find(row => row.apiKeyEnv === activeRef(scope))
+        ? visibleAccounts(config()).find(row => row.apiKeyEnv === activeRef(scope))
         : accountForId((preview ? state.previewId : state.accountId) ?? '')
       if (account?.enabled === false) return { toast: t.switchDisabled }
       if (typeof scope.sessionId !== 'string' || !scope.sessionId || !account) {
@@ -442,24 +449,26 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
       scope: Scope,
       event: Event,
       ops: Array<{ op: 'set'; path: string[]; value: unknown }>,
-      rollbackPatch?: Record<string, unknown>,
+      rollbackPatch?: Record<string, unknown> | (() => Record<string, unknown>),
+      successPatch?: Record<string, unknown>,
     ) => {
       const t = COPY[language(event.locale)]
       const settings = ready.get('settings')
       const row = settings?.describe().find(entry => entry.ns === PROFILE_ENTRY_ID)
+      const rollback = () => (typeof rollbackPatch === 'function' ? rollbackPatch() : rollbackPatch)
       if (!settings || !row) {
         const { patch } = publishSettingsNotice(scope, t.settingsSaveFailed, 'red')
-        return { patch: { ...patch, ...rollbackPatch }, toast: t.settingsSaveFailed }
+        return { patch: { ...patch, ...rollback() }, toast: t.settingsSaveFailed }
       }
       try {
         await settings.mutate(row.ns, ops, row.revision)
         const { patch } = publishSettingsNotice(scope, t.settingsSaved, 'green')
         syncQuotaTimer()
         refreshInterested()
-        return { patch, toast: t.settingsSaved }
+        return { patch: { ...patch, ...successPatch }, toast: t.settingsSaved }
       } catch {
         const { patch } = publishSettingsNotice(scope, t.settingsSaveFailed, 'red')
-        return { patch: { ...patch, ...rollbackPatch }, toast: t.settingsSaveFailed }
+        return { patch: { ...patch, ...rollback() }, toast: t.settingsSaveFailed }
       }
     }
 
@@ -501,13 +510,37 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
             focusedAccountId: account.id,
             focusedAccountTitle: label,
             focusedEnabled: account.enabled !== false,
-            ...accountNotice(COPY[locale].routeHint, 'gray'),
+            ...accountNotice(accountModeOf(config()) === 'single' ? COPY[locale].singleHint : COPY[locale].routeHint, 'gray'),
             form: { rename: label, key: '' },
           },
         }
       },
       'switch-preview': (scope, event) => switchAccount(scope, event, true),
       'set-session-account': (scope, event) => switchAccount(scope, event, false),
+      'set-account-mode': async (scope, event) => {
+        const mode = eventString(event, 'value')
+        const t = COPY[language(event.locale)]
+        if (mode !== 'single' && mode !== 'smart') return { toast: t.poolChangeFailed }
+        const status = await options.accountManager.execute({ kind: 'set-account-mode', mode })
+        if (status !== 'applied') return { patch: { accountMode: accountModeOf(config()) }, toast: t.poolChangeFailed }
+        stateFor(scope).accountNotice = undefined
+        stateFor(scope).previewId = undefined
+        notify()
+        return { refresh: true }
+      },
+      'select-single-account': async (scope, event) => {
+        const t = COPY[language(event.locale)]
+        const state = stateFor(scope)
+        const account = accountForId(state.accountId ?? '')
+        if (!account || accountModeOf(config()) !== 'single') return { toast: t.switchFailed }
+        const status = await options.accountManager.execute({ kind: 'select-single-account', ref: account.apiKeyEnv })
+        if (status !== 'applied') return { toast: t.switchFailed }
+        state.previewId = undefined
+        state.accountNotice = accountNotice(t.switched, 'green')
+        notify()
+        void readQuota(account.apiKeyEnv, true)
+        return { toast: t.switched, refresh: true }
+      },
       'set-account-enabled': async (scope, event) => {
         const t = COPY[language(event.locale)]
         const account = accountForId(stateFor(scope).accountId ?? '')
@@ -539,12 +572,13 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
         if (next === undefined) return undefined
         const t = COPY[language(event.locale)]
         const failed = () => ({ patch: { autoEnableNewModels: config().autoEnableNewModels !== false }, toast: t.toggleFailed })
-        const settings = ready.get('settings')
-        const row = settings?.describe().find(row => row.ns === PROFILE_ENTRY_ID)
         const entry = catalog.get('catalog')
-        if (!settings || !row || !entry || entry.pending) return failed()
+        if (!ready.get('settings')?.describe().some(row => row.ns === PROFILE_ENTRY_ID) || !entry || entry.pending) return failed()
         await readModels(true)
         if (catalog.get('catalog') !== entry || !entry.value || entry.pending || entry.error || entry.value.stale) return failed()
+        const settings = ready.get('settings')
+        const row = settings?.describe().find(entry => entry.ns === PROFILE_ENTRY_ID)
+        if (!settings || !row) return failed()
         const ops = autoEnableModelOps(entry.value.models, row.value as OpencodeGoConfig, next)
         try {
           await settings.mutate(row.ns, ops, row.revision)
@@ -575,7 +609,8 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
         }
         const status = await options.accountManager.execute({ kind: 'rename', ref: account.apiKeyEnv, name: name.trim() })
         const applied = status === 'applied'
-        if (applied && state.accountId === account.id) state.rename = name.trim()
+        const cleaned = cleanAccountName(name.trim())
+        if (applied && state.accountId === account.id) state.rename = cleaned || name.trim()
         const toast = applied ? t.accountRenamed : t.accountRenameFailed
         publishAccountNotice(scope, toast, applied ? 'green' : 'red')
         return { toast }
@@ -589,28 +624,35 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
         return {
           pending: { label: locale === 'zh' ? '正在更新 Key…' : 'Updating key…', timeoutMs: 20_000 },
           result: async () => {
-            if (!account || typeof key !== 'string' || key.trim().length === 0 || key.length > 400) {
-              return publishAccountNotice(scope, t.accountKeyReplaceFailed, 'red')
+            const failed = () => {
+              const { patch } = publishAccountNotice(scope, t.accountKeyReplaceFailed, 'red')
+              return { patch: { ...patch, form: { key: '' } } }
+            }
+            const parsed = typeof key === 'string' ? normalizeApiKey(key) : { ok: false as const }
+            if (!account || !parsed.ok || typeof key !== 'string' || key.length > 400) {
+              return failed()
             }
             const previous = quotas.get(account.apiKeyEnv)
-            const status = await options.accountManager.execute({ kind: 'replace-key', ref: account.apiKeyEnv, key: key.trim() })
+            let status: SettingsWriteResult
+            try { status = await options.accountManager.execute({ kind: 'replace-key', ref: account.apiKeyEnv, key: parsed.value }) }
+            catch { status = 'rejected' }
             if (status === 'applied') {
               // A credential event may already have started the replacement read.
               if (previous === quotas.get(account.apiKeyEnv)) {
                 quotas.invalidate(ref => ref === account.apiKeyEnv)
                 refreshInterested()
               }
-              publishAccountNotice(scope, t.accountKeyReplaced, 'green')
-              return { toast: t.accountKeyReplaced }
+              const { patch } = publishAccountNotice(scope, t.accountKeyReplaced, 'green')
+              return { patch: { ...patch, form: { key: '' } }, toast: t.accountKeyReplaced }
             }
-            return publishAccountNotice(scope, t.accountKeyReplaceFailed, 'red')
+            return failed()
           },
         }
       },
       'add-account': (scope, event) => {
         const locale = language(event.locale)
         const t = COPY[locale]
-        const before = accountsOf(config()).length
+        const before = visibleAccounts(config()).length
         const name = formValue(event, 'add.name')
         const key = formValue(event, 'add.key')
         return {
@@ -620,10 +662,13 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
               const { patch } = publishAccountNotice(scope, t.addFailed, 'red')
               return { patch: { ...patch, form: { add: { key: '' } } } }
             }
+            const parsed = typeof key === 'string' ? normalizeApiKey(key) : { ok: false as const }
             if (typeof name !== 'string' || name.trim().length === 0 || name.trim().length > 80
-              || typeof key !== 'string' || key.trim().length === 0 || key.length > 400) return failed()
+              || !parsed.ok || typeof key !== 'string' || key.length > 400) return failed()
             const id = randomUUID().replaceAll('-', '')
-            const status = await options.accountManager.execute({ kind: 'add', id, name: name.trim(), key: key.trim() })
+            let status: SettingsWriteResult
+            try { status = await options.accountManager.execute({ kind: 'add', id, name: name.trim(), key: parsed.value }) }
+            catch { status = 'rejected' }
             if (status !== 'applied') return failed()
             const message = before === 0 ? t.addedRefresh : before === 1 ? t.addedRefreshMulti : t.addedSelect
             const { patch } = publishAccountNotice(scope, message, 'green')
@@ -683,25 +728,32 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
           const { patch } = publishSettingsNotice(scope, t.settingsInvalidUrl, 'red')
           return { patch, toast: t.settingsInvalidUrl }
         }
-        const res = await mutateSettings(scope, event, [
-          { op: 'set', path: ['baseURL'], value: baseURL },
-          { op: 'set', path: ['proxyURL'], value: proxyURL },
-        ])
-        return {
-          ...res,
-          patch: {
-            ...res.patch,
+        return mutateSettings(
+          scope,
+          event,
+          [
+            { op: 'set', path: ['baseURL'], value: baseURL },
+            { op: 'set', path: ['proxyURL'], value: proxyURL },
+          ],
+          () => {
+            const persisted = config()
+            return {
+              proxyCredentialHint: hasProxyCredentials(persisted.proxyURL) ? t.settingsProxyRedacted : '',
+              form: { settings: { baseURL: persisted.baseURL, proxyURL: displayProxyURL(persisted.proxyURL) } },
+            }
+          },
+          {
             proxyCredentialHint: hasProxyCredentials(proxyURL) ? t.settingsProxyRedacted : '',
             form: { settings: { baseURL, proxyURL: displayProxyURL(proxyURL) } },
           },
-        }
+        )
       },
       'open-plugin-settings': () => ({ open: 'plugins' }),
     } satisfies PanelHandlers<ConsoleAction>)
 
     const watchSession = sessionSubscriptions(ready, options.accountManager, scope => {
       notify(scope)
-      if (accountsOf(config()).length === 0) return
+      if (visibleAccounts(config()).length === 0) return
       const visible = [...listeners].some(listener => listener.consoleOpen && listener.scope.sessionId === scope.sessionId)
         || config().showComposerQuota && [...stripListeners].some(listener => listener.scope.sessionId === scope.sessionId)
       if (visible) void readQuota(activeRef(scope))
@@ -713,7 +765,7 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
       const release = watchSession(normalized)
       const unsubscribe = subscribe({ consoleOpen, scope: normalized, emit, locale })
       syncQuotaTimer()
-      if (consoleOpen && accountsOf(config()).length > 0) readScopeQuota(normalized)
+      if (consoleOpen && visibleAccounts(config()).length > 0) readScopeQuota(normalized)
       if (consoleOpen) void readModels()
       return () => {
         release()
@@ -723,8 +775,8 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
     }
 
     const { consoleView, accountsView } = consoleViews(() => {
-      const all = accountsOf(config())
-      return { total: all.length, enabled: all.filter(account => account.enabled !== false).length }
+      const all = visibleAccounts(config())
+      return { total: all.length, single: accountModeOf(config()) === 'single', enabled: all.filter(account => account.enabled !== false).length }
     })
     bridge.panel('go-console', {
       view: consoleView,
@@ -745,7 +797,7 @@ export function installDshGoConsole(ctx: Context, options: PanelOptions): void {
       stripListeners.add(listener)
       try { emit(stripFor(normalized, locale)) } catch {}
       syncQuotaTimer()
-      if (config().showComposerQuota && accountsOf(config()).length > 0) void readQuota(activeRef(normalized))
+      if (config().showComposerQuota && visibleAccounts(config()).length > 0) void readQuota(activeRef(normalized))
       return () => { release(); stripListeners.delete(listener); syncQuotaTimer() }
     })
 

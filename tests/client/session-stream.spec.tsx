@@ -1,5 +1,5 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type { OpencodeGoSettings } from '../../src/shared/contracts.ts'
@@ -12,7 +12,8 @@ afterEach(cleanup)
 
 function composer(mounted = Promise.resolve()) {
   const host = sessionTransport()
-  const remote = { $stream: host.$stream, opencodeGoAccounts: host.accounts }
+  const execute = vi.fn(async () => ({ ok: true, value: 'applied' }))
+  const remote = { $stream: host.$stream, opencodeGoAccounts: { ...host.accounts, execute } }
   const settings = createConfigForm<OpencodeGoSettings>({
     usageDisplay: 'off', showSidebarQuota: true, showComposerUsage: false,
     accounts: [{ id: 'a', name: 'One', apiKeyEnv: 'ACCOUNT_A' }, { id: 'b', name: 'Two', apiKeyEnv: 'ACCOUNT_B' }],
@@ -25,7 +26,7 @@ function composer(mounted = Promise.resolve()) {
   const readUsage = vi.fn()
   const props = { settings: settings.form, directory, usageStore: testUsageStore(readUsage), t: String }
   const app = (id: string) => <ConversationUsage {...props} sessionId={id} />
-  return { host, app, settings, sessions, current: activeConversation.getSnapshot, readUsage }
+  return { host, app, settings, sessions, execute, current: activeConversation.getSnapshot, readUsage }
 }
 
 it('follows snapshots with only the sidebar enabled, including notice removal, without polling', async () => {
@@ -40,7 +41,6 @@ it('follows snapshots with only the sidebar enabled, including notice removal, w
   await act(async () => host.publish('chat', { ref: 'ACCOUNT_B' }))
   expect(current()?.account).toEqual({ ref: 'ACCOUNT_B' })
   await act(async () => vi.advanceTimersByTimeAsync(30_000))
-  expect(host.accounts.readSession).not.toHaveBeenCalled()
   expect(host.accounts.followSession).toHaveBeenCalledOnce()
   expect(readUsage).not.toHaveBeenCalled()
   await act(async () => settings.publish({ value: { ...settings.form.getSnapshot().value!, showSidebarQuota: false } }))
@@ -126,5 +126,49 @@ it('does not let a late selection acknowledgement overwrite a newer Host snapsho
   expect(current()?.account).toEqual({ ref: 'ACCOUNT_A' })
   host.accounts.selectSession.mockResolvedValueOnce({ ok: true, value: { ref: 'ACCOUNT_A' } })
   await expect(sessions.select('one', 'ACCOUNT_B')).resolves.toBe(false)
+  view.unmount()
+})
+
+it('offers global selection and smart routing when a single account runs out of quota', async () => {
+  const { host, app, settings, readUsage, execute } = composer()
+  const limit = { status: 'rate-limited', percent: 100, resetsAt: new Date(Date.now() + 60_000).toISOString() }
+  readUsage.mockResolvedValue({ rolling: limit, weekly: limit, monthly: limit })
+  settings.publish({ status: 'ready', writable: true, value: {
+    ...settings.form.getSnapshot().value!, usageDisplay: 'always', accountMode: 'single', singleAccountId: 'b',
+  } })
+  const view = render(app('chat-single'))
+  await act(async () => {})
+  fireEvent.click(screen.getByRole('button', { name: /usageTitle/ }))
+  expect(screen.getByText('singleExhausted')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'accountSwitchTitle' }))
+  expect(screen.getByText('singleSwitchHint')).toBeTruthy()
+  await act(async () => { fireEvent.click(screen.getByRole('option', { name: /One/ })) })
+  expect(execute).toHaveBeenCalledWith({ kind: 'select-single-account', ref: 'ACCOUNT_A' })
+  expect(host.accounts.selectSession).not.toHaveBeenCalled()
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'enableSmartRouting' })) })
+  expect(execute).toHaveBeenLastCalledWith({ kind: 'set-account-mode', mode: 'smart' })
+  view.unmount()
+})
+
+it('allows ConversationUsage session account selection when settings are read-only (writable: false)', async () => {
+  const { host, app, settings, readUsage } = composer()
+  readUsage.mockResolvedValue({
+    rolling: { status: 'ok', percent: 10, resetsAt: '2026-12-01T00:00:00Z' },
+    weekly: { status: 'ok', percent: 20, resetsAt: '2026-12-07T00:00:00Z' },
+    monthly: { status: 'ok', percent: 30, resetsAt: '2026-12-31T00:00:00Z' },
+  })
+  settings.publish({
+    status: 'ready', writable: false,
+    value: {
+      usageDisplay: 'always', showSidebarQuota: false, showComposerUsage: false,
+      accounts: [{ id: 'a', name: 'One', apiKeyEnv: 'ACCOUNT_A' }, { id: 'b', name: 'Two', apiKeyEnv: 'ACCOUNT_B' }],
+    },
+  })
+  const view = render(app('chat-ro'))
+  await act(async () => {})
+  fireEvent.click(screen.getByRole('button', { name: /usageTitle/ }))
+  fireEvent.click(screen.getByRole('button', { name: /accountSwitchAction/ }))
+  await act(async () => { fireEvent.click(screen.getByRole('option', { name: /Two/ })) })
+  expect(host.accounts.selectSession).toHaveBeenCalledExactlyOnceWith('chat-ro', 'ACCOUNT_B')
   view.unmount()
 })

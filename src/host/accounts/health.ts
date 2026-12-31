@@ -1,7 +1,7 @@
 import { AccountLoadTracker } from './load.ts'
 import { createHash } from 'node:crypto'
 import { assertBaseURL } from '../config.ts'
-import { accountsOf, type AccountSettings, type GoAccountSwitch, type AccountPoolStatus } from '../../shared/contracts.ts'
+import { accountModeOf, accountsOf, enabledAccounts, type AccountSettings, type GoAccountSwitch, type AccountPoolStatus } from '../../shared/contracts.ts'
 
 type CredentialState = { state: 'configured'; fingerprint?: string } | { state: 'unavailable' | 'unknown' }
 export type GoCooldown = { until: number; reason: GoAccountSwitch['reason'] }
@@ -58,10 +58,12 @@ export class GoAccountHealth {
     for (const ref of this.versions.keys()) {
       if (this.versions.size <= MAX_TRACKED_REFS) break
       if (this.roster.has(ref) || ref === preserve) continue
+      const stale = this.fingerprints(ref)
       this.versions.delete(ref)
       this.credentials.delete(ref)
       this.attemptedKeys.delete(ref)
       this.unboundRejections.delete(ref)
+      for (const fp of stale) this.release(fp)
     }
   }
 
@@ -69,10 +71,10 @@ export class GoAccountHealth {
     this.load.invalidate(ref)
     this.versions.set(ref, ++this.epoch)
     this.unboundRejections.delete(ref)
-    const previous = this.fingerprint(ref)
+    const previous = this.fingerprints(ref)
     if (this.credentials.get(ref)?.state === 'configured') this.credentials.set(ref, { state: 'configured' })
     this.attemptedKeys.delete(ref)
-    if (previous !== undefined) this.release(previous)
+    for (const fp of previous) this.release(fp)
     this.pruneVersions(ref)
   }
 
@@ -80,14 +82,13 @@ export class GoAccountHealth {
     this.load.invalidate(ref)
     this.versions.set(ref, ++this.epoch)
     this.unboundRejections.delete(ref)
+    const previous = this.fingerprints(ref)
     if (credentialChanged) {
-      const previous = this.fingerprint(ref)
       this.credentials.delete(ref)
       this.attemptedKeys.delete(ref)
-      if (previous !== undefined) this.release(previous)
+      for (const fp of previous) this.release(fp)
     } else {
-      const current = this.fingerprint(ref)
-      if (current !== undefined) this.rejections.delete(current)
+      for (const fp of previous) this.rejections.delete(fp)
     }
     this.pruneVersions(ref)
   }
@@ -136,6 +137,15 @@ export class GoAccountHealth {
     return credential?.state === 'configured' ? credential.fingerprint : undefined
   }
 
+  private fingerprints(ref: string): string[] {
+    const seen = new Set<string>()
+    const attempted = this.attemptedKeys.get(ref)
+    if (attempted !== undefined) seen.add(attempted)
+    const credential = this.credentials.get(ref)
+    if (credential?.state === 'configured' && credential.fingerprint !== undefined) seen.add(credential.fingerprint)
+    return [...seen]
+  }
+
   private adopt(ref: string, fingerprint: string): void {
     const pending = this.unboundRejections.get(ref)
     if (pending === undefined) return
@@ -166,10 +176,11 @@ export class GoAccountHealth {
 
   pool(settings: AccountSettings): AccountPoolStatus {
     const list = accountsOf(settings)
+    const enabled = new Set(enabledAccounts(settings).map(account => account.apiKeyEnv))
     const canonical = new Map<string, string>()
     for (const preferConfigured of [true, false]) {
       for (const account of list) {
-        if (account.enabled === false) continue
+        if (!enabled.has(account.apiKeyEnv)) continue
         const ref = account.apiKeyEnv
         if ((this.credentialState(ref) === 'configured') !== preferConfigured) continue
         const fingerprint = this.fingerprint(ref)
@@ -181,7 +192,7 @@ export class GoAccountHealth {
       const ref = account.apiKeyEnv
       const state = this.credentialState(ref)
       const fingerprint = this.fingerprint(ref)
-      const disabled = account.enabled === false
+      const disabled = !enabled.has(ref)
       const duplicateOf = disabled || fingerprint === undefined || canonical.get(fingerprint) === ref
         ? undefined : canonical.get(fingerprint)
       if (!disabled && duplicateOf === undefined && state === 'configured') {
@@ -194,6 +205,10 @@ export class GoAccountHealth {
 
   canRoute(settings: AccountSettings, ref: string): boolean {
     const accounts = settings.accounts ?? []
+    if (accountModeOf(settings) === 'single') {
+      return this.credentialState(ref) !== 'unavailable'
+        && accounts.some(account => account.id === settings.singleAccountId && account.apiKeyEnv === ref)
+    }
     const index = accounts.findIndex(account => account.apiKeyEnv === ref)
     if (index < 0 || accounts[index]!.enabled === false || this.credentialState(ref) === 'unavailable') return false
     const key = this.fingerprint(ref)
@@ -207,16 +222,21 @@ export class GoAccountHealth {
   }
 
   // Unknown credentials are verified by the request executor, after known working keys.
-  candidates(settings: AccountSettings, gateway: string): string[] {
-    const now = Date.now()
+  candidates(settings: AccountSettings, gateway: string, preferAllowance = true): string[] {
     const refs = accountsOf(settings).map(account => account.apiKeyEnv).filter(ref => this.canRoute(settings, ref))
-    const tier = (ref: string) => this.poolCooldown(ref, gateway, now) ? 2 : this.credentialState(ref) === 'unknown' ? 1 : 0
-    return this.load.order(refs, now).sort((a, b) => tier(a) - tier(b))
+    return this.order(refs, gateway, Date.now(), preferAllowance)
   }
 
-  poolCooldown(ref: string, gateway: string, now = Date.now(), fingerprint?: string): GoCooldown | undefined {
-    const until = this.load.exhausted(ref, now)
-    return this.cooldown(ref, gateway, now, fingerprint) ?? (until ? { until, reason: 'quota' } : undefined)
+  order(refs: readonly string[], gateway: string, now = Date.now(), preferAllowance = true): string[] {
+    // Go allowance readings are scheduling hints. Only the gateway can reject balance use.
+    const tiers: [string[], string[], string[], string[]] = [[], [], [], []]
+    for (const ref of refs) {
+      const tier = this.cooldown(ref, gateway, now) ? 3
+        : preferAllowance && this.load.exhausted(ref, now) ? 2
+          : this.credentialState(ref) === 'unknown' ? 1 : 0
+      tiers[tier]!.push(ref)
+    }
+    return tiers.flatMap(group => group.length ? this.load.order(group, now) : [])
   }
 
   cooldown(ref: string, gateway: string, now = Date.now(), fingerprint = this.fingerprint(ref)): GoCooldown | undefined {

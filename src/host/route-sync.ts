@@ -5,7 +5,7 @@ import {
   LlmError, type AdapterRegistrationHandle,
   type LlmModelDiscoveryRequest,
 } from '@deepseek-ai/dsh-llm'
-import { accountRefOf, accountsOf, enabledAccounts, PROFILE_ENTRY_ID, type OpencodeGoConfig } from '../shared/contracts.ts'
+import { accountModeOf, accountRefOf, accountsOf, enabledAccounts, PROFILE_ENTRY_ID, type OpencodeGoConfig } from '../shared/contracts.ts'
 import type { GoAccountManager } from './accounts/index.ts'
 import type { OpencodeGoAdapter } from './llm/adapter.ts'
 import { PROVIDER_ID, discoverCatalogModels, type GoCatalogManager } from './llm/catalog.ts'
@@ -98,7 +98,8 @@ function installModelDiscovery(ctx: Context, { current, catalogs }: RouteOptions
 
 function pickerSettingsKey(cfg: OpencodeGoConfig): string {
   return JSON.stringify([
-    cfg.modelVisibility ?? {}, cfg.autoEnableNewModels !== false, cfg.knownModelIds ?? [], cfg.deferredModelIds ?? [],
+    cfg.modelVisibility ?? {}, cfg.modelDefaultEffort ?? {}, cfg.modelContextWindows ?? {},
+    cfg.autoEnableNewModels !== false, cfg.knownModelIds ?? [], cfg.deferredModelIds ?? [],
     cfg.baseURL, cfg.proxyURL, cfg.showModelMultiplier !== false, cfg.protocolOverrides ?? null,
   ])
 }
@@ -113,7 +114,8 @@ export function installRouteSync(ctx: Context, options: RouteOptions): () => voi
     if (registration) ctx.emit('llm/models-updated', PROVIDER_ID)
   }
   let settingsKey = pickerSettingsKey(entry)
-  let policyKey = JSON.stringify(entry.retryPolicy)
+  const policyIdentity = (cfg: OpencodeGoConfig) => JSON.stringify([accountModeOf(cfg), cfg.retryPolicy])
+  let policyKey = policyIdentity(entry)
   let routeCheck = 0
   let endpoint = entry.baseURL
   let credentialProvider = ctx.get('credentials')
@@ -130,21 +132,24 @@ export function installRouteSync(ctx: Context, options: RouteOptions): () => voi
       registration = undefined
       // syncConnections retires paused WebSockets after their last frame.
       const config = current()
-      if (!config.enabled || !config.accounts.some(row => row.enabled === false)) adapter.clearConnections()
+      if (!config.enabled || config.accounts.length === enabledAccounts(config).length) adapter.clearConnections()
     }
   }
+
+  const routability = (cfg: OpencodeGoConfig): string =>
+    JSON.stringify(enabledAccounts(cfg).map(account => health.canRoute(cfg, account.apiKeyEnv)))
 
   const syncRoute = (): void => {
     const check = ++routeCheck
     const config = current()
-    accountManager.capture()
     health.reconcile(config)
+    accountManager.capture()
     if (endpoint !== config.baseURL) {
       endpoint = config.baseURL
       for (const row of config.accounts) health.load.invalidate(row.apiKeyEnv)
     }
     // DSH captures the retry policy at registration. Picker data is read live.
-    const nextPolicy = JSON.stringify(config.retryPolicy)
+    const nextPolicy = policyIdentity(config)
     if (policyKey !== nextPolicy) {
       registration?.replace([PROVIDER_ID])
       policyKey = nextPolicy
@@ -168,10 +173,12 @@ export function installRouteSync(ctx: Context, options: RouteOptions): () => voi
     for (const ref of checkedRefs) if (!refs.includes(ref)) checkedRefs.delete(ref)
     const pending = refs.filter(ref => !checkedRefs.has(ref) || health.credentialState(ref) === 'unknown')
     if (!credentials) {
+      const before = routability(config)
       for (const ref of pending) {
         health.publish(ref, health.version(ref), probeEnvironment(ctx, ref))
         checkedRefs.add(ref)
       }
+      if (pending.length && routability(config) !== before) accountManager.credentialChanged()
       syncAdapter(config.enabled && refs.some(ref => health.credentialState(ref) === 'configured'))
       if (pending.length) ctx.emit('opencode-go/account-health-updated')
       return
@@ -191,8 +198,11 @@ export function installRouteSync(ctx: Context, options: RouteOptions): () => voi
         if (check !== routeCheck) return
         const sameVersion = health.isCurrent(ref, version)
         if (sameVersion) {
+          const live = current()
+          const before = routability(live)
           health.publish(ref, version, result)
           checkedRefs.add(ref)
+          if (routability(live) !== before) accountManager.credentialChanged()
           ctx.emit('opencode-go/account-health-updated')
         }
         const state = health.credentialState(ref)
@@ -224,12 +234,16 @@ export function installRouteSync(ctx: Context, options: RouteOptions): () => voi
   })
   ctx.inject(['credentials'], (credentialsCtx) => {
     credentialsCtx.on('credentials/reference-updated', (ref) => {
-      if (accountsOf(current()).some(account => account.apiKeyEnv === ref)) {
+      const config = current()
+      if (accountsOf(config).some(account => account.apiKeyEnv === ref)) {
         adapter.closeAccount(ref)
-        health.invalidate(ref)
+        const enabled = enabledAccounts(config).some(account => account.apiKeyEnv === ref)
+        if (enabled) health.invalidate(ref)
+        else health.forget(ref)
         checkedRefs.delete(ref)
         accountManager.credentialChanged()
         syncRoute()
+        if (!enabled) ctx.emit('opencode-go/account-health-updated')
       }
     })
   })

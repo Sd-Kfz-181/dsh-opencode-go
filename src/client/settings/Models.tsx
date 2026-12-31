@@ -1,23 +1,32 @@
 import shared from './Section.module.css'
 import css from './Models.module.css'
-import { Button, Switch, IconChevronDownOutlineRegular as ChevronDown } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { HintMark } from './Fields.tsx'
+import {
+  Button,
+  IconChevronDownOutlineRegular as ChevronDown,
+  IconRefreshOutlineRegular as RefreshIcon,
+  IconSlidersTwoOutlineRegular as SlidersIcon,
+  Switch,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { Translate } from '../i18n/index.ts'
 import { formatDateTime } from '../format.ts'
-import { useMemo, useState, useSyncExternalStore } from 'react'
-import { reasoningMemory } from '../models/reasoning-memory.ts'
+import { useMemo, useState } from 'react'
 import type { OpencodeGoModels, OpencodeGoSectionState } from './controller.ts'
 import { isModelEnabled, sortModels } from '../../shared/contracts.ts'
 import { useScheduledTransitionClock } from '../models/quota-badge.ts'
 import {
   ModelEditor,
-  filterAndSortModels,
   useDisclosurePopover,
   type BatchUndoState,
-  type ModelFilterMode,
-  type ModelSortMode,
   type ModelViewState,
 } from './ModelEditor.tsx'
+import {
+  emptyModelFilters,
+  filterAndSortModels,
+  isModelCustomized,
+  modelFilterCounts,
+  type ModelFilterState,
+  type ModelSortMode,
+} from './model-filter.ts'
 
 function ModelSyncStatus({ models, t, locale }: {
   models: OpencodeGoModels
@@ -68,18 +77,21 @@ function ModelsBody({ models, t }: {
     {models.count === 0 ? <p className={shared.hint}>{t('modelsEmpty')}</p> : null}</>
 }
 
-export function ModelsSettings({ state, t, locale, disabled, setAutoEnableNewModels, setModelEnabled, loadModels, surface = 'settings' }: {
+export function ModelsSettings({ state, t, locale, disabled, setAutoEnableNewModels, setModelEnabled, setModelDefaultEffort, loadModels, surface = 'settings',
+  setModelContextWindow }: {
   state: OpencodeGoSectionState
   t: Translate
   locale?: string
   disabled: boolean
   setAutoEnableNewModels: (next: boolean) => void
   setModelEnabled: (id: string | readonly string[], next: boolean) => Promise<boolean>
+  setModelDefaultEffort: (id: string, effort: string | undefined) => Promise<boolean>
+  setModelContextWindow: (id: string, value: number | null) => Promise<boolean>
   loadModels: () => void
   surface?: 'settings' | 'page'
 }) {
   const [query, setQuery] = useState('')
-  const [filter, setFilter] = useState<ModelFilterMode>('all')
+  const [filters, setFilters] = useState<ModelFilterState>(emptyModelFilters)
   const [sortMode, setSortMode] = useState<ModelSortMode>('default')
   const [batchUndo, setBatchUndo] = useState<BatchUndoState | null>(null)
   const [batchMenuOpen, setBatchMenuOpen] = useState(false)
@@ -98,13 +110,17 @@ export function ModelsSettings({ state, t, locale, disabled, setAutoEnableNewMod
     const settings = { autoEnableNewModels, knownModelIds, deferredModelIds, modelVisibility }
     return new Set(all.filter(model => isModelEnabled(model, settings)))
   }, [all, autoEnableNewModels, knownModelIds, deferredModelIds, modelVisibility])
-  const filteredEntries = useMemo(() => filterAndSortModels({
-    all, query, filter, sortMode, now, enabledModels,
-  }), [all, query, filter, sortMode, now, enabledModels])
+  const customizedModelIds = useMemo(() => new Set(all.filter(model =>
+    isModelCustomized(model, state.modelContextWindows, state.modelDefaultEffort)
+  ).map(model => model.id)), [all, state.modelContextWindows, state.modelDefaultEffort])
+  const filterInput = useMemo(() => ({ all, query, filters, now, enabledModels, customizedModelIds }),
+    [all, query, filters, now, enabledModels, customizedModelIds])
+  const filteredEntries = useMemo(() => filterAndSortModels({ ...filterInput, sortMode }), [filterInput, sortMode])
+  const counts = useMemo(() => modelFilterCounts(filterInput), [filterInput])
   const toggleable = useMemo(() => filteredEntries.filter(entry => !entry.configurationMissing), [filteredEntries])
   const enableTargets = useMemo(() => toggleable.filter(entry => !enabledModels.has(entry)), [toggleable, enabledModels])
   const disableTargets = useMemo(() => toggleable.filter(entry => enabledModels.has(entry)), [toggleable, enabledModels])
-  const visibilityDisabled = disabled || state.pickerSaving
+  const visibilityDisabled = disabled || state.pickerSaving || state.saving
   const canEnableAll = !visibilityDisabled && enableTargets.length > 0
   const canDisableAll = !visibilityDisabled && disableTargets.length > 0
   const applyBatch = async (enable: boolean) => {
@@ -115,55 +131,61 @@ export function ModelsSettings({ state, t, locale, disabled, setAutoEnableNewMod
     }
   }
   const viewState: ModelViewState = {
-    all, entries: filteredEntries, now, query, filter, sortMode, batchUndo, setQuery, setFilter, setSortMode, setBatchUndo,
+    all, entries: filteredEntries, counts, now, query, filters, sortMode, batchUndo, setQuery, setFilters, setSortMode, setBatchUndo,
   }
 
   return <section className={surface === 'page' ? css.cardModelsPage : shared.cardModels}>
     <div id="opencode-go-models" className={shared.cardBody + ' ' + css.modelsBody}>
       <div className={css.modelToolbar}>
-        <strong>{t('modelsGoTab')}{models.status === 'ready' ? " · " + models.count : ""}</strong>
-        <ModelSyncStatus models={models} t={t} locale={locale} />
-        <div className={css.modelTools}>
-          <Button variant="outline" size="sm"
-            disabled={state.models.status === 'loading' || state.models.status === 'ready' && state.models.refreshing}
-            onClick={loadModels}>{t('modelsRefresh')}</Button>
-          <div ref={batchPopover.wrapRef} className={css.popoverWrap}>
-            <button ref={batchPopover.triggerRef} type="button" className={css.modelBatchTrigger}
-              aria-expanded={batchMenuOpen} aria-controls="opencode-go-model-batch-menu"
-              aria-label={t('modelsBatchMenuLabel')}
-              onClick={() => { setBatchMenuOpen(open => !open) }}>
-              <span>{t('modelsBatchMenu')}</span>
-              <ChevronDown className={batchMenuOpen ? css.popoverChevronOpen : css.popoverChevron} />
-            </button>
-            {batchMenuOpen ? <div id="opencode-go-model-batch-menu" className={css.modelPopover} role="group" aria-label={t('modelsBatchMenuLabel')}>
-              <button type="button" className={css.popoverItem} aria-label={t('modelsEnableAll')} disabled={!canEnableAll}
-                onClick={() => { void applyBatch(true) }}>
-                <span>{t('modelsEnableAll')}</span>
-                <span className={css.popoverCount} aria-hidden="true">{enableTargets.length}</span>
+        <div className={css.modelToolbarTop}>
+          <div className={css.modelTitleRow}>
+            <h3 className={css.modelTitle}>{t('modelsGoTab')}</h3>
+            {models.status === 'ready' ? <span className={css.modelCountPill}>{models.count}</span> : null}
+          </div>
+          <div className={css.modelTools}>
+            <ModelSyncStatus models={models} t={t} locale={locale} />
+            <Button variant="outline" size="sm"
+              icon={<RefreshIcon size={14} />}
+              disabled={state.models.status === 'loading' || state.models.status === 'ready' && state.models.refreshing}
+              onClick={loadModels}>{t('modelsRefresh')}</Button>
+            <PreferencesControl t={t} autoEnableNewModels={autoEnableNewModels}
+              autoEnableDisabled={Boolean(visibilityDisabled || state.saving || models.status !== 'ready' || models.refreshing || models.stale)}
+              setAutoEnableNewModels={setAutoEnableNewModels} />
+            <div ref={batchPopover.wrapRef} className={css.popoverWrap}>
+              <button ref={batchPopover.triggerRef} type="button" className={css.modelBatchTrigger}
+                aria-expanded={batchMenuOpen} aria-controls="opencode-go-model-batch-menu"
+                aria-label={t('modelsBatchMenuLabel')}
+                onClick={() => { setBatchMenuOpen(open => !open) }}>
+                <span>{t('modelsBatchMenu')}</span>
+                <ChevronDown className={batchMenuOpen ? css.popoverChevronOpen : css.popoverChevron} />
               </button>
-              <button type="button" className={css.popoverItem} aria-label={t('modelsDisableAll')} disabled={!canDisableAll}
-                onClick={() => { void applyBatch(false) }}>
-                <span>{t('modelsDisableAll')}</span>
-                <span className={css.popoverCount} aria-hidden="true">{disableTargets.length}</span>
-              </button>
-            </div> : null}
+              {batchMenuOpen ? <div id="opencode-go-model-batch-menu" className={css.modelPopover} role="group" aria-label={t('modelsBatchMenuLabel')}>
+                <button type="button" className={css.popoverItem} aria-label={t('modelsEnableAll')} disabled={!canEnableAll}
+                  onClick={() => { void applyBatch(true) }}>
+                  <span>{t('modelsEnableAll')}</span>
+                  <span className={css.popoverCount} aria-hidden="true">{enableTargets.length}</span>
+                </button>
+                <button type="button" className={css.popoverItem} aria-label={t('modelsDisableAll')} disabled={!canDisableAll}
+                  onClick={() => { void applyBatch(false) }}>
+                  <span>{t('modelsDisableAll')}</span>
+                  <span className={css.popoverCount} aria-hidden="true">{disableTargets.length}</span>
+                </button>
+              </div> : null}
+            </div>
           </div>
         </div>
-      </div>
-      <div className={css.preferences} role="group" aria-label={t('modelPreferences')}>
-        <div className={css.preference}>
-          <span>{t('autoEnableNewModels')} <HintMark hint={t('autoEnableNewModelsHint')} /></span>
-          <Switch label={t('autoEnableNewModels')} checked={autoEnableNewModels}
-            disabled={visibilityDisabled || state.saving || models.status !== 'ready' || models.refreshing || models.stale}
-            onChange={setAutoEnableNewModels} />
-        </div>
-        <EffortPreference t={t} />
       </div>
       <div className={css.modelPanel}>
         <ModelsBody models={models} t={t} />
         {state.pickerFailed ? <p className={shared.failedNote} role="alert">{t('pickerFailed')}</p> : null}
+        {state.effortFailed ? <p className={shared.failedNote} role="alert">{t('modelDefaultEffortFailed')}</p> : null}
         <ModelEditor t={t} locale={locale} disabled={disabled}
-          enabledModels={enabledModels} visibilitySaving={state.pickerSaving}
+          enabledModels={enabledModels} visibilitySaving={state.pickerSaving || state.saving}
+          modelDefaultEffort={state.modelDefaultEffort}
+          contextWindows={state.modelContextWindows}
+          budgetBusy={state.modelBudgetSaving}
+          onModelDefaultEffort={setModelDefaultEffort}
+          onSetContextWindow={setModelContextWindow}
           view={viewState}
           onModelEnabled={setModelEnabled} />
       </div>
@@ -171,31 +193,30 @@ export function ModelsSettings({ state, t, locale, disabled, setAutoEnableNewMod
   </section>
 }
 
-function EffortPreference({ t }: { t: Translate }) {
-  const remember = useSyncExternalStore(reasoningMemory.subscribe, reasoningMemory.enabled, reasoningMemory.enabled)
-  const count = useSyncExternalStore(reasoningMemory.subscribe, reasoningMemory.count, reasoningMemory.count)
-  return <>
-    <div className={css.preference}>
-      <span>{t('rememberEffort')} <HintMark hint={t('rememberEffortHint')} /></span>
-      <Switch label={t('rememberEffort')} checked={remember} onChange={reasoningMemory.setEnabled} />
-    </div>
-    <MemoryActions key={count} t={t} count={count} />
-  </>
-}
-
-function MemoryActions({ t, count }: { t: Translate; count: number }) {
-  const [confirming, setConfirming] = useState(false)
-  const { wrapRef, triggerRef } = useDisclosurePopover(confirming, () => setConfirming(false))
-  return <div ref={wrapRef} className={css.memoryActions}>
-    <span aria-live="polite">{confirming ? t('clearEffortPrompt', { count })
-      : count ? t('effortMemoryCount', { count }) : t('effortMemoryEmpty')}</span>
-    <div>
-      <button type="button" className={shared.reset} ref={triggerRef} disabled={!count}
-        onClick={() => setConfirming(!confirming)}>
-        {confirming ? t('accountCancel') : t('clearEffortMemory')}
-      </button>
-      {confirming ? <button type="button" className={css.confirmClear}
-        onClick={reasoningMemory.clear}>{t('clearEffortConfirm')}</button> : null}
-    </div>
+function PreferencesControl({ t, autoEnableNewModels, autoEnableDisabled, setAutoEnableNewModels }: {
+  t: Translate
+  autoEnableNewModels: boolean
+  autoEnableDisabled: boolean
+  setAutoEnableNewModels: (next: boolean) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const popover = useDisclosurePopover(open, () => { setOpen(false) })
+  return <div ref={popover.wrapRef} className={css.popoverWrap + ' ' + css.preferencesWrap}>
+    <Button ref={popover.triggerRef} variant="outline" size="sm" icon={<SlidersIcon size={14} />}
+      aria-label={t('modelPreferences')} aria-expanded={open} aria-controls="opencode-go-model-preferences-menu"
+      onClick={() => { setOpen(current => !current) }}>
+      {t('modelPreferencesShort')}
+    </Button>
+    {open ? <div id="opencode-go-model-preferences-menu"
+      className={css.modelPopover + ' ' + css.preferencesPopover} role="group" aria-label={t('modelPreferences')}>
+      <div className={css.preferencePopoverRow}>
+        <div className={css.preferencePopoverCopy}>
+          <strong>{t('autoEnableNewModels')}</strong>
+          <span>{t('autoEnableNewModelsHint')}</span>
+        </div>
+        <Switch label={t('autoEnableNewModels')} checked={autoEnableNewModels} disabled={autoEnableDisabled}
+          onChange={setAutoEnableNewModels} />
+      </div>
+    </div> : null}
   </div>
 }

@@ -1,7 +1,7 @@
+import quotaCss from '../../src/client/usage/UsagePill.module.css'
 import { usageRemote } from '../../src/shared/rpc.ts'
 import { sessionTransport } from '../support/session-stream.ts'
 import { createGoRemotes } from '../../src/client/remotes.ts'
-import { reasoningMemory } from '../../src/client/models/reasoning-memory.ts'
 import { apply, inject as clientInject } from '../../src/client/index.ts'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest'
@@ -9,6 +9,7 @@ import {
   createAnalyticsReport,
   testHostTheme, testUsageStore, sectionController, acceptFormWrites, bindSnapshotSelector, createConfigForm, defaultClientSettings, field, modelsOf as listing,
   openBatchMenu, openFilterSortMenu, sectionActions as actions, sectionStateOf as stateOf, translator,
+  openModelBudgetTab,
 } from '../support/client.ts'
 import * as store from '@deepseek-ai/dsh-client-store'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -90,12 +91,55 @@ describe("settings page and catalog capacities", () => {
       expect(pageBody.scrollTop).toBe(0)
     })
 
-    it('keeps appearance on its own tab and applies all four edits immediately', () => {
+    it('shows filter-empty message instead of empty-query quotes when a model filter has no matches', () => {
+      renderSection(stateOf({
+        models: listing([{ id: 'alpha', name: 'Alpha' }]),
+        modelVisibility: field('{"alpha":true}'),
+      }))
+      const offButton = screen.getByRole('button', { name: /Off/ })
+      fireEvent.click(offButton)
+      expect(document.body.textContent).not.toContain('No models match “”')
+      expect(document.body.textContent).toContain('No models match the current filter.')
+    })
+
+    it('cancels stale poolRetry timers on sync when accountsLoaded is false', async () => {
+      const { SectionAccounts } = await import('../../src/client/settings/account-status.ts')
+      vi.useFakeTimers()
+      try {
+        const host = createConfigForm<OpencodeGoSettings>()
+        host.publish({ status: 'ready', value: { ...defaultClientSettings, accounts: [{ id: 'a', name: 'A', apiKeyEnv: 'KEY_A' }] } })
+        const readPool = vi.fn(async () => ({
+          ok: true as const,
+          value: { accounts: [{ ref: 'KEY_A', state: 'unknown' as const }], eligibleRefs: [], configuredCount: 0, ready: false, coolingRefs: [], loads: [] },
+        }))
+        const accounts = new SectionAccounts(host.form, {
+          usage: testUsageStore(vi.fn(), vi.fn()),
+          describeCredentials: vi.fn(async () => ({ ok: true as const, value: {} })),
+          execute: vi.fn(async () => 'applied' as const),
+          readPool,
+        }, () => false, vi.fn())
+        // Schedule a retry via actions.refreshPool while accountsLoaded is still false
+        accounts.actions.refreshPool()
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(readPool).toHaveBeenCalledTimes(1)
+        // Change roster identity while accountsLoaded is false
+        host.publish({ status: 'ready', value: { ...defaultClientSettings, accounts: [{ id: 'b', name: 'B', apiKeyEnv: 'KEY_B' }] } })
+        accounts.sync()
+        await vi.advanceTimersByTimeAsync(2000)
+        expect(readPool).toHaveBeenCalledTimes(1)
+        accounts.dispose()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('keeps appearance on its own tab and applies edits immediately', () => {
       const reading = actions()
       renderSection(stateOf(), reading, { foldedModels: true })
       expect(screen.queryByRole('switch', { name: en.showSidebarQuotaLabel })).toBeNull()
       expect(screen.queryByRole('switch', { name: en.usagePillBorderLabel })).toBeNull()
-      expect(screen.queryByRole('radiogroup', { name: en.appearanceThemeLabel })).toBeNull()
+      expect(screen.queryByRole('radiogroup', { name: en.usagePillMonthlyBorderLabel })).toBeNull()
       expect(screen.queryByRole('radiogroup', { name: en.usagePillStyleLabel })).toBeNull()
       selectTab('appearance')
       const panel = document.getElementById('opencode-go-panel-appearance') as HTMLElement
@@ -108,29 +152,61 @@ describe("settings page and catalog capacities", () => {
       expect(zh.showSidebarQuotaHint).toContain('标题栏')
       expect(zh.showSidebarQuotaHint).toContain('调宽')
       expect(within(panel).getByRole('button', { name: en.showModelMultiplierHint })).toBeTruthy()
+      expect(en.showModelMultiplierHint).toMatch(/turn off/i)
+      expect(zh.showModelMultiplierHint).toContain('关闭后')
       expect(panel.textContent).toContain(en.usagePillBorderSummary)
+      expect(panel.textContent).toContain(en.usagePillMonthlyBorderSummary)
       expect(panel.textContent).toContain(en.showSidebarQuotaSummary)
       expect(panel.textContent).toContain(en.showModelMultiplierSummary)
-      const theme = screen.getByRole('radiogroup', { name: en.appearanceThemeLabel })
-      expect(panel.contains(theme)).toBe(true)
-      expect(within(theme).getByRole<HTMLInputElement>('radio', { name: en.appearanceTheme_native }).checked).toBe(true)
-      fireEvent.click(within(theme).getByRole('radio', { name: en.appearanceTheme_classic }))
-      expect(reading.edit).toHaveBeenCalledWith('appearanceTheme', 'classic')
+      expect(panel.querySelector('[name="opencode-go-appearance-theme"]')).toBeNull()
       const toggle = screen.getByRole('switch', { name: en.showSidebarQuotaLabel })
       expect(toggle.getAttribute('aria-checked')).toBe('false')
       fireEvent.click(toggle)
       expect(reading.edit).toHaveBeenCalledWith('showSidebarQuota', 'true')
       const group = screen.getByRole('radiogroup', { name: en.usagePillStyleLabel })
+      const normalToggle = within(group).getByRole('button', { name: en.appearanceSandboxNormalToggle })
+      const alertToggle = within(group).getByRole('button', { name: en.appearanceSandboxAlertToggle })
+      const preview = () => group.querySelector('[data-pill-style="badge"]') as HTMLElement
+      expect(normalToggle.getAttribute('aria-pressed')).toBe('true')
+      expect(alertToggle.getAttribute('aria-pressed')).toBe('false')
+      expect(preview().getAttribute('data-monthly-border')).toBeNull()
+      expect(preview().parentElement!.querySelector('path[stroke-dasharray]')).toBeNull()
+      fireEvent.click(alertToggle)
+      expect(normalToggle.getAttribute('aria-pressed')).toBe('false')
+      expect(alertToggle.getAttribute('aria-pressed')).toBe('true')
+      expect(within(group).getAllByText(en.appearanceSandboxAccount).length).toBeGreaterThan(0)
+      expect(preview().getAttribute('data-monthly-border')).toBe('')
+      expect(preview().parentElement!.querySelector('path[stroke-dasharray="62 100"]')).not.toBeNull()
+      expect(group.textContent).not.toContain(`${en.usageMonthShort} 62%`)
+      fireEvent.click(normalToggle)
+      expect(normalToggle.getAttribute('aria-pressed')).toBe('true')
+      expect(preview().getAttribute('data-monthly-border')).toBeNull()
       expect(within(group).getAllByRole('radio')).toHaveLength(5)
       expect(within(group).getByRole<HTMLInputElement>('radio', { name: en.usagePillStyle_badge }).checked).toBe(true)
       for (const style of ['concentric', 'fill', 'bars', 'rings'] as const) {
         fireEvent.click(within(group).getByRole('radio', { name: en[`usagePillStyle_${style}`] }))
         expect(reading.edit).toHaveBeenLastCalledWith('usagePillStyle', style)
       }
+      const panelGroup = screen.getByRole('radiogroup', { name: en.usagePanelStyleLabel })
+      expect(within(panelGroup).getAllByRole('radio')).toHaveLength(3)
+      expect(panelGroup.textContent).toContain(en.usagePanelStyleTag_precision)
+      expect(panelGroup.textContent).toContain(en.usagePanelStyleTag_tonal)
+      expect(panelGroup.textContent).toContain(en.usagePanelStyleTag_segmented)
+      expect(within(panelGroup).getByRole<HTMLInputElement>('radio', { name: en.usagePanelStyle_precision }).checked).toBe(true)
+      for (const style of ['tonal', 'segmented'] as const) {
+        fireEvent.click(within(panelGroup).getByRole('radio', { name: en[`usagePanelStyle_${style}`] }))
+        expect(reading.edit).toHaveBeenLastCalledWith('usagePanelStyle', style)
+      }
       const borderToggle = screen.getByRole('switch', { name: en.usagePillBorderLabel })
       expect(borderToggle.getAttribute('aria-checked')).toBe('true')
       fireEvent.click(borderToggle)
       expect(reading.edit).toHaveBeenLastCalledWith('usagePillBorder', 'false')
+      const monthlyGroup = screen.getByRole('radiogroup', { name: en.usagePillMonthlyBorderLabel })
+      expect(within(monthlyGroup).getByRole('radio', { name: en.usagePillMonthlyBorder_alert }).getAttribute('aria-checked')).toBe('true')
+      for (const mode of ['off', 'always', 'alert'] as const) {
+        fireEvent.click(within(monthlyGroup).getByRole('radio', { name: en[`usagePillMonthlyBorder_${mode}`] }))
+        expect(reading.edit).toHaveBeenLastCalledWith('usagePillMonthlyBorder', mode)
+      }
       const multiplierToggle = screen.getByRole('switch', { name: en.showModelMultiplierLabel })
       expect(multiplierToggle.getAttribute('aria-checked')).toBe('true')
       fireEvent.click(multiplierToggle)
@@ -138,36 +214,650 @@ describe("settings page and catalog capacities", () => {
       expect(reading.save).not.toHaveBeenCalled()
     })
 
-    it('keeps the applied page theme Native while a Classic draft is only previewed', () => {
-      renderSection(stateOf({ appearanceTheme: field('classic'), appliedAppearanceTheme: 'native' }), {}, { foldedModels: true })
-      const page = document.querySelector('[style*="--go-bg"]') as HTMLElement
-      expect(page.style.getPropertyValue('--go-display-font')).toContain('--dsw-font-family')
+    it('previews monthly border progress without text alerts and respects the border alert setting', () => {
+      renderSection(stateOf({ usagePillStyle: field('concentric'), showSidebarQuota: field('true') }), actions(), { foldedModels: true })
       selectTab('appearance')
-      const theme = screen.getByRole('radiogroup', { name: en.appearanceThemeLabel })
-      expect(within(theme).getByRole<HTMLInputElement>('radio', { name: en.appearanceTheme_classic }).checked).toBe(true)
-      const previews = within(theme).getAllByText(`${en.usageRollingShort} 24% · ${en.usageWeekShort} 48%`)
-      expect(previews.some(sample => sample.parentElement?.style.getPropertyValue('--go-display-font').includes('Anthropic Serif'))).toBe(true)
-      expect(page.style.getPropertyValue('--go-display-font')).toContain('--dsw-font-family')
+      const group = screen.getByRole('radiogroup', { name: en.usagePillStyleLabel })
+      const alertToggle = within(group).getByRole('button', { name: en.appearanceSandboxAlertToggle })
+      fireEvent.click(alertToggle)
+      const preview = () => group.querySelector('[data-pill-style="concentric"]') as HTMLElement
+      expect(preview().getAttribute('data-monthly-border')).toBe('')
+      expect(preview().querySelector('[data-role="rolling"]')?.getAttribute('data-level')).toBe('normal')
+      expect(preview().querySelector('[data-role="weekly"]')?.getAttribute('data-level')).toBe('normal')
+      expect(preview().parentElement!.querySelectorAll('path[pathLength="100"]')).toHaveLength(2)
+      expect(preview().parentElement!.querySelector('path[stroke-dasharray="62 100"]')).not.toBeNull()
+      expect(preview().textContent).not.toContain(`${en.usageMonthShort} 62%`)
+      expect(within(preview()).getByText(en.appearanceSandboxAccount)).toBeTruthy()
+    })
+
+    it('omits the preview border alert when the border alert setting is off', () => {
+      renderSection(stateOf({ usagePillStyle: field('concentric'), usagePillMonthlyBorder: field('off') }), actions(), { foldedModels: true })
+      selectTab('appearance')
+      const group = screen.getByRole('radiogroup', { name: en.usagePillStyleLabel })
+      fireEvent.click(within(group).getByRole('button', { name: en.appearanceSandboxAlertToggle }))
+      const preview = group.querySelector('[data-pill-style="concentric"]') as HTMLElement
+      expect(preview.getAttribute('data-monthly-border')).toBeNull()
+      expect(preview.parentElement!.querySelector('path[stroke-dasharray]')).toBeNull()
+    })
+
+    it('previews monthly progress even in normal mode when monthly border is set to always', () => {
+      renderSection(stateOf({ usagePillStyle: field('rings'), usagePillMonthlyBorder: field('always') }), actions(), { foldedModels: true })
+      selectTab('appearance')
+      const group = screen.getByRole('radiogroup', { name: en.usagePillStyleLabel })
+      const preview = group.querySelector('[data-pill-style="rings"]') as HTMLElement
+      expect(preview.getAttribute('data-monthly-border')).toBe('')
+      expect(preview.parentElement!.querySelector('path[stroke-dasharray="38 100"]')).not.toBeNull()
+    })
+
+    function stubQuotaDialog(): HTMLDialogElement {
+      const dialog = document.querySelector('dialog')!
+      dialog.showModal = () => dialog.setAttribute('open', '')
+      dialog.close = () => {
+        dialog.removeAttribute('open')
+        dialog.dispatchEvent(new Event('close'))
+      }
+      return dialog
+    }
+
+    function openStatefulQuotaEditor() {
+      const store = renderSection(stateOf({ showSidebarQuota: field('true') }), {
+        edit: (name, text) => {
+          const prev = store.getSnapshot()
+          store.set({ ...prev, [name]: field(text, { overridden: true }) })
+        },
+      }, { foldedModels: true })
+      selectTab('appearance')
+      return { store, dialog: stubQuotaDialog() }
+    }
+
+    function createQuotaControllerHost() {
+      const host = createConfigForm<OpencodeGoSettings>()
+      const applySet = (fieldName: string, value: unknown, accepted: boolean) => {
+        if (accepted) {
+          const snap = host.form.getSnapshot()
+          host.publish({
+            revision: (snap.revision ?? 0) + 1,
+            value: { ...snap.value, [fieldName]: value },
+            user: { ...snap.user, [fieldName]: value },
+          })
+        }
+        return accepted
+      }
+      host.mutate.mockImplementation(async ops => {
+        const snap = host.form.getSnapshot()
+        const nextValue = { ...snap.value } as Record<string, unknown>
+        const nextUser = { ...snap.user } as Record<string, unknown>
+        for (const op of ops) {
+          if (op.op === 'set' && op.path.length === 1) {
+            nextValue[op.path[0]!] = op.value
+            nextUser[op.path[0]!] = op.value
+          }
+        }
+        host.publish({
+          revision: (snap.revision ?? 0) + 1,
+          value: nextValue as OpencodeGoSettings,
+          user: nextUser as OpencodeGoSettings,
+        })
+        return true
+      })
+      host.publish({
+        status: 'ready', writable: true, revision: 1,
+        base: { showSidebarQuota: true, sidebarQuotaStyle: 'segmented', sidebarQuotaModules: [] },
+        user: { showSidebarQuota: true },
+        value: { showSidebarQuota: true, sidebarQuotaStyle: 'segmented', sidebarQuotaModules: [] },
+      })
+      const controller = sectionController(host.form)
+      const injected = controller.inject()
+      render(<OpencodeGoSection {...injected} useOpencodeGo={bindSnapshotSelector(injected.hooks.opencodeGo)} t={t} />)
+      selectTab('appearance')
+      return { host, controller, dialog: stubQuotaDialog(), applySet }
+    }
+
+    it('edits the actual card through the appearance module library and replacement menu', () => {
+      const callbacks = actions()
+      renderSection(stateOf({ showSidebarQuota: field('true') }), callbacks, { foldedModels: true })
+      selectTab('appearance')
+      const dialog = stubQuotaDialog()
+      fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+      const editor = within(dialog)
+      expect(editor.getByRole('button', { name: en.editor_standard }).getAttribute('aria-pressed')).toBe('true')
+      fireEvent.click(editor.getByRole('button', { name: en.editor_quotaOnly }))
+      expect(callbacks.edit).toHaveBeenLastCalledWith('sidebarQuotaModules', '["quota","tabs","content"]')
+      fireEvent.click(editor.getAllByRole('button', { name: en.editor_float })[0]!)
+      expect(editor.getByRole('button', { name: en.sidebarQuotaStyle_gauge })).toBeTruthy()
+      fireEvent.change(editor.getByRole('combobox'), { target: { value: 'console' } })
+      expect(callbacks.edit).toHaveBeenLastCalledWith('sidebarQuotaModules',
+        '["logo","account","refresh","console","quota","trend","tabs","content","pool","forecast","dashboard"]')
+      fireEvent.click(editor.getByRole('button', { name: en.editor_preview }))
+      expect(editor.queryByText(en.editor_library)).toBeNull()
+      expect(editor.getByRole('group', { name: en.editor_widthLabel })).toBeTruthy()
+    })
+
+    it('supports clicking the outer preview, undo/redo shortcuts, responsive preview widths, and light dismiss', () => {
+      const { dialog } = openStatefulQuotaEditor()
+      const previewCard = document.querySelector('[data-quota-style]')!
+      fireEvent.click(previewCard.parentElement!.parentElement!)
+      expect(dialog.hasAttribute('open')).toBe(true)
+
+      const editor = within(dialog)
+      fireEvent.click(editor.getByRole('button', { name: en.editor_quotaOnly }))
+      expect(editor.getByRole('button', { name: en.editor_quotaOnly }).getAttribute('aria-pressed')).toBe('true')
+      expect(editor.getByRole('button', { name: en.editor_standard }).getAttribute('aria-pressed')).toBe('false')
+
+      // Undo & Redo via keyboard shortcuts
+      fireEvent.keyDown(editor.getByRole('button', { name: en.editor_quotaOnly }), { key: 'z', ctrlKey: true })
+      expect(editor.getByRole('button', { name: en.editor_standard }).getAttribute('aria-pressed')).toBe('true')
+      fireEvent.keyDown(editor.getByRole('button', { name: en.editor_standard }), { key: 'z', ctrlKey: true, shiftKey: true })
+      expect(editor.getByRole('button', { name: en.editor_quotaOnly }).getAttribute('aria-pressed')).toBe('true')
+
+      // Reset to default and verify style selector stays visible on Trend page
+      fireEvent.click(editor.getByRole('button', { name: en.editor_reset }))
+      fireEvent.click(editor.getByRole('tab', { name: en.sidebarQuotaTabTrend }))
+      expect(editor.getByRole('button', { name: en.sidebarQuotaStyle_compact })).toBeTruthy()
+      expect(editor.getAllByText(en.editor_quotaOnlyTag)).toHaveLength(2)
+
+      // Light-dismiss fallback closes dialog when pressing and releasing outside dialog bounds
+      vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue({
+        left: 100, right: 900, top: 100, bottom: 700, width: 800, height: 600, x: 100, y: 100, toJSON: () => ({}),
+      })
+      fireEvent.pointerDown(dialog, { clientX: 200, clientY: 200 })
+      fireEvent.pointerUp(dialog, { clientX: 20, clientY: 20 })
+      expect(dialog.hasAttribute('open')).toBe(true)
+      fireEvent.pointerDown(dialog, { clientX: 20, clientY: 20 })
+      fireEvent.pointerUp(dialog, { clientX: 20, clientY: 20 })
+      expect(dialog.hasAttribute('open')).toBe(false)
+    })
+
+    it('leaves Alt+arrows to the host while plain arrows still navigate quota tabs', () => {
+      const { dialog, store } = openStatefulQuotaEditor()
+      fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+      const editor = within(dialog)
+      const tool = dialog.querySelector('[data-drag-item="refresh"]')!
+      const content = dialog.querySelector('[data-drag-item="content"]')!
+      const quota = editor.getByRole('tab', { name: en.sidebarQuotaTabQuota })
+      const before = store.getSnapshot().sidebarQuotaModules.text
+      for (const target of [content, tool, quota]) {
+        fireEvent.click(target)
+        for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+          expect(fireEvent.keyDown(target, { key, altKey: true })).toBe(true)
+          expect(store.getSnapshot().sidebarQuotaModules.text).toBe(before)
+        }
+      }
+      expect(quota.getAttribute('aria-selected')).toBe('true')
+      fireEvent.keyDown(quota, { key: 'ArrowRight' })
+      expect(editor.getByRole('tab', { name: en.sidebarQuotaTabTrend }).getAttribute('aria-selected')).toBe('true')
+    })
+
+    it('reorders modules via pointer drag without re-registering window listeners and cancels on Escape', () => {
+      const { dialog } = openStatefulQuotaEditor()
+      fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+
+      const container = dialog.querySelector<HTMLElement>('[data-drag-container="blocks"]')!
+      const blocks = () => Array.from(container.querySelectorAll<HTMLElement>('[data-drag-item][data-drag-group="blocks"]'))
+      const mockRects = () => {
+        vi.spyOn(container, 'getBoundingClientRect').mockReturnValue({
+          left: 0, right: 320, top: 0, bottom: 500, width: 320, height: 500, x: 0, y: 0, toJSON: () => ({}),
+        })
+        blocks().forEach((el, i) => {
+          vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+            left: 0, right: 320, top: i * 100, bottom: (i + 1) * 100 - 10, width: 320, height: 90, x: 0, y: i * 100, toJSON: () => ({}),
+          })
+        })
+      }
+      mockRects()
+
+      const addSpy = vi.spyOn(window, 'addEventListener')
+      const removeSpy = vi.spyOn(window, 'removeEventListener')
+      // Drag first block (tabs) below the last block (dashboard) across 20 pointer moves.
+      fireEvent.pointerDown(blocks()[0]!, { button: 0, pointerId: 1, clientX: 50, clientY: 40 })
+      for (let step = 1; step <= 20; step++) {
+        fireEvent.pointerMove(window, { pointerId: 1, clientX: 50, clientY: 40 + step * 22 })
+      }
+      expect(addSpy).not.toHaveBeenCalled()
+      expect(removeSpy).not.toHaveBeenCalled()
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 50, clientY: 480 })
+      expect(blocks().map(el => el.dataset.dragItem)).toEqual(['content', 'pool', 'forecast', 'dashboard', 'tabs'])
+
+      // Start dragging content and press Escape -> cancels reorder without closing dialog
+      mockRects()
+      fireEvent.pointerDown(blocks()[0]!, { button: 0, pointerId: 2, clientX: 50, clientY: 40 })
+      fireEvent.pointerMove(window, { pointerId: 2, clientX: 50, clientY: 280 })
+      fireEvent.keyDown(window, { key: 'Escape' })
+      fireEvent.pointerUp(window, { pointerId: 2, clientX: 50, clientY: 280 })
+      expect(dialog.hasAttribute('open')).toBe(true)
+      expect(blocks().map(el => el.dataset.dragItem)).toEqual(['content', 'pool', 'forecast', 'dashboard', 'tabs'])
+    })
+
+    it.each([0.2, 0.8])('reorders a tall module to the bottom regardless of grab offset (%f height) with transformed rects', grabRatio => {
+      const { dialog } = openStatefulQuotaEditor()
+      fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+
+      const container = dialog.querySelector<HTMLElement>('[data-drag-container="blocks"]')!
+      const blocks = () => Array.from(container.querySelectorAll<HTMLElement>('[data-drag-item][data-drag-group="blocks"]'))
+      // Realistic block heights: tabs(32), content(180), pool(64), forecast(48), dashboard(30)
+      const heights = [32, 180, 64, 48, 30]
+      let cursor = 0
+      const baseRects = heights.map(height => {
+        const top = cursor
+        cursor += height + 16
+        return { left: 0, right: 320, top, bottom: top + height, width: 320, height }
+      })
+      vi.spyOn(container, 'getBoundingClientRect').mockReturnValue({
+        left: 0, right: 320, top: 0, bottom: cursor, width: 320, height: cursor, x: 0, y: 0, toJSON: () => ({}),
+      })
+      blocks().forEach((el, index) => {
+        const base = baseRects[index]!
+        vi.spyOn(el, 'getBoundingClientRect').mockImplementation(() => {
+          const match = el.style.transform.match(/translate3d\(([-\d.]+)px,\s*([-\d.]+)px/)
+          const dx = match ? Number(match[1]) : 0
+          const dy = match ? Number(match[2]) : 0
+          return {
+            left: base.left + dx, right: base.right + dx, top: base.top + dy, bottom: base.bottom + dy,
+            width: base.width, height: base.height, x: base.left + dx, y: base.top + dy, toJSON: () => ({}),
+          }
+        })
+      })
+
+      const grabY = baseRects[1]!.top + baseRects[1]!.height * grabRatio
+      const dropY = baseRects[4]!.bottom + 12
+      fireEvent.pointerDown(blocks()[1]!, { button: 0, pointerId: 1, clientX: 80, clientY: grabY })
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 80, clientY: grabY + 20 })
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 80, clientY: dropY })
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 80, clientY: dropY })
+      expect(blocks().map(el => el.dataset.dragItem)).toEqual(['tabs', 'pool', 'forecast', 'dashboard', 'content'])
+    })
+
+    it('compensates for narrow-viewport ancestor scrolling during drag and recalculates slots on scroll', () => {
+      const { dialog } = openStatefulQuotaEditor()
+      fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+
+      const container = dialog.querySelector<HTMLElement>('[data-drag-container="blocks"]')!
+      const blocks = () => Array.from(container.querySelectorAll<HTMLElement>('[data-drag-item][data-drag-group="blocks"]'))
+      const card = dialog.querySelector<HTMLElement>('[data-quota-style]')!
+      const canvas = card.parentElement!.parentElement!
+      const workspace = canvas.parentElement!
+
+      // Simulate narrow viewport where .workspace scrolls 170px while .canvas stays scrollTop=0.
+      let workspaceScrollTop = 0
+      vi.spyOn(canvas, 'getBoundingClientRect').mockImplementation(() => ({
+        left: 0, right: 474, top: 100 - workspaceScrollTop, bottom: 700 - workspaceScrollTop,
+        width: 474, height: 600, x: 0, y: 100 - workspaceScrollTop, toJSON: () => ({}),
+      }))
+      const heights = [32, 180, 64, 48, 30]
+      let cursor = 140
+      const baseRects = heights.map(height => {
+        const top = cursor
+        cursor += height + 16
+        return { left: 20, right: 340, top, bottom: top + height, width: 320, height }
+      })
+      vi.spyOn(container, 'getBoundingClientRect').mockReturnValue({
+        left: 20, right: 340, top: 140, bottom: cursor, width: 320, height: cursor - 140, x: 20, y: 140, toJSON: () => ({}),
+      })
+      blocks().forEach((el, index) => {
+        const base = baseRects[index]!
+        vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+          ...base, x: base.left, y: base.top, toJSON: () => ({}),
+        })
+      })
+
+      const marker = canvas.lastElementChild as HTMLElement
+      fireEvent.pointerDown(blocks()[1]!, { button: 0, pointerId: 7, clientX: 80, clientY: 200 })
+      fireEvent.pointerMove(window, { pointerId: 7, clientX: 80, clientY: 334 })
+      expect(blocks()[1]!.style.transform).toMatch(/^translate3d\(0px,\s*134px,\s*0(?:px)?\)\s*scale\(1\.015\)$/)
+      expect(marker.style.display).toBe('none')
+
+      // Scroll ancestor .workspace by 170px without moving the pointer -> transform, marker & target slot update immediately.
+      workspaceScrollTop = 170
+      fireEvent.scroll(workspace)
+      expect(blocks()[1]!.style.transform).toMatch(/^translate3d\(0px,\s*304px,\s*0(?:px)?\)\s*scale\(1\.015\)$/)
+      expect(marker.style.display).toBe('block')
+      expect(marker.style.top).toBe('420px')
+
+      fireEvent.pointerUp(window, { pointerId: 7, clientX: 80, clientY: 334 })
+      expect(blocks().map(el => el.dataset.dragItem)).toEqual(['tabs', 'pool', 'forecast', 'content', 'dashboard'])
+    })
+
+    it('preserves effective pending layout across reopen during in-flight saves so selecting Default is not skipped', async () => {
+      const { host, controller, dialog, applySet } = createQuotaControllerHost()
+      const gate1 = Promise.withResolvers<boolean>()
+      const gate2 = Promise.withResolvers<boolean>()
+      host.set
+        .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate1.promise))
+        .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate2.promise))
+      try {
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        let editor = within(dialog)
+        let presetsBar = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_quotaOnly }))
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_trendOnly }))
+        fireEvent.click(editor.getByRole('button', { name: en.editor_close }))
+        expect(dialog.hasAttribute('open')).toBe(false)
+
+        // Reopen while write #1 is still in flight -> editor reflects pending Trend only and allows switching back to Default.
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        editor = within(dialog)
+        presetsBar = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        expect(presetsBar.getByRole('button', { name: en.editor_trendOnly }).getAttribute('aria-pressed')).toBe('true')
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_standard }))
+        expect(presetsBar.getByRole('button', { name: en.editor_standard }).getAttribute('aria-pressed')).toBe('true')
+
+        await act(async () => { gate1.resolve(true); await Promise.resolve() })
+        await act(async () => { gate2.resolve(true); await Promise.resolve() })
+        expect(host.form.getSnapshot().value?.sidebarQuotaModules).toEqual([])
+      } finally {
+        controller.dispose()
+      }
+    })
+
+    it('advances rollback checkpoints across partial async save success and scopes failure state to quota editor writes', async () => {
+      const { host, controller, dialog, applySet } = createQuotaControllerHost()
+      try {
+        // 1. Default -> Quota only (succeeds) while Trend only (queued) fails -> settles on Quota only with Undo back to Default.
+        const gate1 = Promise.withResolvers<boolean>()
+        const gate2 = Promise.withResolvers<boolean>()
+        host.set
+          .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate1.promise))
+          .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate2.promise))
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        const editor = within(dialog)
+        const presetsBar = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        const undoBtn = () => editor.getByRole<HTMLButtonElement>('button', { name: new RegExp(en.editor_undo) })
+        const redoBtn = () => editor.getByRole<HTMLButtonElement>('button', { name: en.editor_redo })
+
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_quotaOnly }))
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_trendOnly }))
+        await act(async () => { gate1.resolve(true); await Promise.resolve() })
+        await act(async () => { gate2.resolve(false); await Promise.resolve() })
+        expect(presetsBar.getByRole('button', { name: en.editor_quotaOnly }).getAttribute('aria-pressed')).toBe('true')
+        expect(editor.getByRole('alert').textContent).toBe(en.immediateWriteFailed)
+        expect(undoBtn().disabled).toBe(false)
+
+        // 2. Style-only edit after a module failure clears quota-editor alert and preserves Undo.
+        host.set.mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, true))
+        await act(async () => {
+          fireEvent.click(editor.getByRole('button', { name: en.sidebarQuotaStyle_gauge }))
+          await Promise.resolve()
+        })
+        expect(editor.queryByRole('alert')).toBeNull()
+        expect(editor.getByRole('button', { name: en.sidebarQuotaStyle_gauge }).getAttribute('aria-pressed')).toBe('true')
+        expect(undoBtn().disabled).toBe(false)
+
+        // 3. Undo succeeds while a queued edit fails -> preserves both Undo (to Default) and Redo (to gauge).
+        const undoGate = Promise.withResolvers<boolean>()
+        const failGate = Promise.withResolvers<boolean>()
+        host.set
+          .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await undoGate.promise))
+          .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await failGate.promise))
+        fireEvent.click(undoBtn())
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_pool }))
+        await act(async () => { undoGate.resolve(true); await Promise.resolve() })
+        await act(async () => { failGate.resolve(false); await Promise.resolve() })
+        expect(presetsBar.getByRole('button', { name: en.editor_quotaOnly }).getAttribute('aria-pressed')).toBe('true')
+        expect(editor.getByRole('button', { name: en.sidebarQuotaStyle_segmented }).getAttribute('aria-pressed')).toBe('true')
+        expect(undoBtn().disabled).toBe(false)
+        expect(redoBtn().disabled).toBe(false)
+
+        host.set.mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, true))
+        await act(async () => { fireEvent.click(undoBtn()); await Promise.resolve() })
+        expect(presetsBar.getByRole('button', { name: en.editor_standard }).getAttribute('aria-pressed')).toBe('true')
+
+        // 4. An unrelated Appearance failure (showSidebarQuota) must not leak into QuotaEditor or wipe Undo.
+        fireEvent.click(editor.getByRole('button', { name: en.editor_close }))
+        host.set.mockResolvedValueOnce(false)
+        await act(async () => {
+          fireEvent.click(screen.getByRole('switch', { name: en.showSidebarQuotaLabel }))
+          await Promise.resolve()
+        })
+        expect(host.form.getSnapshot().value?.showSidebarQuota).toBe(true)
+
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        const reopened = within(dialog)
+        expect(reopened.queryByRole('alert')).toBeNull()
+        host.set.mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, true))
+        await act(async () => {
+          fireEvent.click(within(reopened.getByRole('group', { name: en.editor_presetsLabel })).getByRole('button', { name: en.editor_pool }))
+          await Promise.resolve()
+        })
+        expect(reopened.queryByRole('alert')).toBeNull()
+        expect(reopened.getByRole<HTMLButtonElement>('button', { name: new RegExp(en.editor_undo) }).disabled).toBe(false)
+      } finally {
+        controller.dispose()
+      }
+    })
+
+    it('reports a rejected layout even when the already queued style succeeds', async () => {
+      const { host, controller, dialog, applySet } = createQuotaControllerHost()
+      const layout = Promise.withResolvers<boolean>()
+      host.set
+        .mockImplementationOnce(async () => layout.promise)
+        .mockImplementationOnce(async (field, value) => applySet(field, value, true))
+      try {
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        const editor = within(dialog)
+        const presets = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        fireEvent.click(presets.getByRole('button', { name: en.editor_quotaOnly }))
+        fireEvent.click(editor.getByRole('button', { name: en.sidebarQuotaStyle_gauge }))
+        await act(async () => { layout.resolve(false) })
+        expect(host.form.getSnapshot().value).toMatchObject({ sidebarQuotaModules: [], sidebarQuotaStyle: 'gauge' })
+        expect(editor.getByRole('alert').textContent).toBe(en.immediateWriteFailed)
+        host.set.mockImplementationOnce(async (field, value) => applySet(field, value, true))
+        await act(async () => { fireEvent.click(editor.getByRole('button', { name: new RegExp(en.editor_undo) })) })
+        expect(host.form.getSnapshot().value).toMatchObject({ sidebarQuotaModules: [], sidebarQuotaStyle: 'segmented' })
+        expect(editor.queryByRole('alert')).toBeNull()
+      } finally { controller.dispose() }
+    })
+
+    it.each(['repeat', 'undo'])('checkpoints the exact coalesced edit for duplicate layouts (%s)', async mode => {
+      const { host, controller, dialog, applySet } = createQuotaControllerHost()
+      const first = Promise.withResolvers<boolean>()
+      const second = Promise.withResolvers<boolean>()
+      host.set
+        .mockImplementationOnce(async (field, value) => applySet(field, value, await first.promise))
+        .mockImplementationOnce(async (field, value) => applySet(field, value, await second.promise))
+        .mockResolvedValueOnce(false)
+        .mockImplementationOnce(async (field, value) => applySet(field, value, true))
+      try {
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        const editor = within(dialog)
+        const presets = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        const preset = (name: string) => fireEvent.click(presets.getByRole('button', { name }))
+        const undo = () => editor.getByRole('button', { name: new RegExp(en.editor_undo) })
+        preset(en.editor_quotaOnly)
+        preset(en.editor_trendOnly)
+        preset(en.editor_pool)
+        // Both histories end at Trend. Only the Undo path should offer Redo to Pool.
+        if (mode === 'undo') fireEvent.click(undo())
+        else preset(en.editor_trendOnly)
+        await act(async () => { first.resolve(true) })
+        preset(en.editor_standard)
+        await act(async () => { second.resolve(true) })
+        expect(presets.getByRole('button', { name: en.editor_trendOnly }).getAttribute('aria-pressed')).toBe('true')
+        expect(editor.getByRole('alert').textContent).toBe(en.immediateWriteFailed)
+        await act(async () => {
+          fireEvent.click(mode === 'undo' ? editor.getByRole('button', { name: en.editor_redo }) : undo())
+        })
+        expect(presets.getByRole('button', { name: en.editor_pool }).getAttribute('aria-pressed')).toBe('true')
+      } finally { controller.dispose() }
+    })
+
+    it('flushes queued edits after the modal closes immediately, queues behind picker writes, and rolls back history on save failure', async () => {
+      const { host, controller, dialog, applySet } = createQuotaControllerHost()
+      const gate1 = Promise.withResolvers<boolean>()
+      const gate2 = Promise.withResolvers<boolean>()
+      host.set
+        .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate1.promise))
+        .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate2.promise))
+      try {
+        // P1 repro: click Quota only -> click Trend only -> immediately close modal while write 1 is in flight.
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        let editor = within(dialog)
+        let presetsBar = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_quotaOnly }))
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_trendOnly }))
+        fireEvent.click(editor.getByRole('button', { name: en.editor_close }))
+        expect(dialog.hasAttribute('open')).toBe(false)
+
+        await act(async () => { gate1.resolve(true); await Promise.resolve() })
+        await act(async () => { gate2.resolve(true); await Promise.resolve() })
+        expect(host.form.getSnapshot().value?.sidebarQuotaModules).toEqual(['account', 'refresh', 'trend', 'tabs', 'content'])
+
+        // Codex PR #238 repro: layout edit issued while a picker write (setSidebarEntry) is in flight must queue and flush.
+        const pickerGate = Promise.withResolvers<boolean>()
+        host.set
+          .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await pickerGate.promise))
+          .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, true))
+        const pickerPromise = controller.setSidebarEntry(true)
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        editor = within(dialog)
+        presetsBar = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_pool }))
+        expect(presetsBar.getByRole('button', { name: en.editor_pool }).getAttribute('aria-pressed')).toBe('true')
+        expect(host.set).toHaveBeenCalledTimes(3) // 2 prior + 1 picker; layout write waits in queue
+        await act(async () => { pickerGate.resolve(true); await pickerPromise; await Promise.resolve() })
+        expect(host.form.getSnapshot().value?.sidebarEntry).toBe(true)
+        expect(host.form.getSnapshot().value?.sidebarQuotaModules).toEqual(['account', 'refresh', 'console', 'quota', 'tabs', 'content', 'pool'])
+
+        // P2 repro: reopen fresh editor, failed first edit rolls back history and keeps Undo disabled;
+        // successful edit followed by failed edit keeps Undo working cleanly.
+        fireEvent.click(editor.getByRole('button', { name: en.editor_close }))
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        editor = within(dialog)
+        presetsBar = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+        const undoBtn = () => editor.getByRole<HTMLButtonElement>('button', { name: new RegExp(en.editor_undo) })
+        expect(undoBtn().disabled).toBe(true)
+
+        host.set.mockResolvedValueOnce(false)
+        await act(async () => {
+          fireEvent.click(presetsBar.getByRole('button', { name: en.editor_quotaOnly }))
+          await Promise.resolve()
+        })
+        expect(presetsBar.getByRole('button', { name: en.editor_pool }).getAttribute('aria-pressed')).toBe('true')
+        expect(undoBtn().disabled).toBe(true)
+
+        host.set.mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, true))
+        await act(async () => {
+          fireEvent.click(presetsBar.getByRole('button', { name: en.editor_quotaOnly }))
+          await Promise.resolve()
+        })
+        expect(undoBtn().disabled).toBe(false)
+
+        host.set.mockResolvedValueOnce(false)
+        await act(async () => {
+          fireEvent.click(presetsBar.getByRole('button', { name: en.editor_trendOnly }))
+          await Promise.resolve()
+        })
+        expect(presetsBar.getByRole('button', { name: en.editor_quotaOnly }).getAttribute('aria-pressed')).toBe('true')
+        expect(undoBtn().disabled).toBe(false)
+
+        host.set.mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, true))
+        await act(async () => {
+          fireEvent.click(undoBtn())
+          await Promise.resolve()
+        })
+        expect(presetsBar.getByRole('button', { name: en.editor_pool }).getAttribute('aria-pressed')).toBe('true')
+        expect(undoBtn().disabled).toBe(true)
+      } finally {
+        controller.dispose()
+      }
+    })
+
+    it('keeps the quota editor interactive during async saves, coalesces rapid edits, and batches multi-field resets atomically', async () => {
+      const { host, controller, dialog, applySet } = createQuotaControllerHost()
+      const gate1 = Promise.withResolvers<boolean>()
+      const gate2 = Promise.withResolvers<boolean>()
+      host.set
+        .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate1.promise))
+        .mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, await gate2.promise))
+      try {
+        fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+        const editor = within(dialog)
+        const presetsBar = within(editor.getByRole('group', { name: en.editor_presetsLabel }))
+
+        // Click 1 starts an async write -> editor stays enabled (no disabled flash) and immediately shows quotaOnly active
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_quotaOnly }))
+        expect(presetsBar.getByRole<HTMLButtonElement>('button', { name: en.editor_quotaOnly }).disabled).toBe(false)
+        expect(presetsBar.getByRole('button', { name: en.editor_quotaOnly }).getAttribute('aria-pressed')).toBe('true')
+        expect(host.set).toHaveBeenCalledTimes(1)
+
+        // Rapid clicks while first write is in flight coalesce instead of firing concurrent writes
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_trendOnly }))
+        fireEvent.click(presetsBar.getByRole('button', { name: en.editor_pool }))
+        expect(presetsBar.getByRole('button', { name: en.editor_pool }).getAttribute('aria-pressed')).toBe('true')
+        expect(host.set).toHaveBeenCalledTimes(1)
+
+        // Resolving write 1 flushes the coalesced latest state (pool) without snapping back to quotaOnly
+        await act(async () => { gate1.resolve(true); await Promise.resolve() })
+        expect(presetsBar.getByRole('button', { name: en.editor_pool }).getAttribute('aria-pressed')).toBe('true')
+        expect(host.set).toHaveBeenCalledTimes(2)
+        expect(host.set).toHaveBeenLastCalledWith('sidebarQuotaModules', ['account', 'refresh', 'console', 'quota', 'tabs', 'content', 'pool'])
+
+        await act(async () => { gate2.resolve(true); await Promise.resolve() })
+        expect(presetsBar.getByRole('button', { name: en.editor_pool }).getAttribute('aria-pressed')).toBe('true')
+
+        // Change style so both modules and style differ from defaults, then Reset -> single atomic mutate
+        host.set.mockImplementationOnce(async (fieldName, value) => applySet(fieldName, value, true))
+        await act(async () => {
+          fireEvent.click(editor.getByRole('button', { name: en.sidebarQuotaStyle_gauge }))
+          await Promise.resolve()
+        })
+        expect(editor.getByRole('button', { name: en.sidebarQuotaStyle_gauge }).getAttribute('aria-pressed')).toBe('true')
+        await act(async () => {
+          fireEvent.click(editor.getByRole('button', { name: en.editor_reset }))
+          await Promise.resolve()
+        })
+        expect(host.mutate).toHaveBeenCalledTimes(1)
+        expect(host.mutate).toHaveBeenCalledWith([
+          { op: 'set', path: ['sidebarQuotaModules'], value: [] },
+          { op: 'set', path: ['sidebarQuotaStyle'], value: 'segmented' },
+        ], 4)
+      } finally {
+        controller.dispose()
+      }
+    })
+
+    it.each(['precision', 'tonal', 'segmented'] as const)('previews all quota windows in the %s layout', style => {
+      renderSection(stateOf({ usagePanelStyle: field(style) }), actions(), { foldedModels: true })
+      selectTab('appearance')
+      const panel = screen.getByRole('radiogroup', { name: en.usagePanelStyleLabel })
+      const rows = Array.from(panel.querySelectorAll<HTMLElement>('[data-window]'))
+      expect(rows.map(row => row.dataset.window)).toEqual(['rolling', 'weekly', 'monthly'])
+      if (style === 'segmented') {
+        for (const row of rows) expect(row.querySelectorAll(`.${quotaCss.segCell}`)).toHaveLength(20)
+      }
+    })
+
+    it.each(['segmented', 'gauge', 'compact'] as const)('shows only the saved %s card outside the editor', style => {
+      renderSection(stateOf({ showSidebarQuota: field('true'), sidebarQuotaStyle: field(style),
+        sidebarQuotaModules: field('["quota","tabs","content"]') }), actions(), { foldedModels: true })
+      selectTab('appearance')
+      const cards = document.querySelectorAll('[data-quota-style]')
+      expect(cards).toHaveLength(1)
+      expect(cards[0].getAttribute('data-quota-style')).toBe(style)
+      expect(cards[0].closest('[inert][aria-hidden="true"]')).toBeTruthy()
+      expect(cards[0].querySelectorAll('progress')).toHaveLength(3)
+      expect(cards[0].querySelector('button')).toBeNull()
+      expect(screen.queryByRole('radio', { name: en[`sidebarQuotaStyle_${style}`] })).toBeNull()
+      expect(screen.getByRole('button', { name: en.editor_customize }).getAttribute('aria-haspopup')).toBe('dialog')
     })
 
     it('disables appearance changes for read-only settings and resets saved appearance overrides', () => {
       const reading = actions()
       const state = stateOf({
-        appearanceTheme: field('classic', { overridden: true }),
         showSidebarQuota: field('true', { overridden: true }),
         usagePillStyle: field('concentric', { overridden: true }),
         usagePillBorder: field('false', { overridden: true }),
+        usagePillMonthlyBorder: field('always', { overridden: true }),
       })
       const store = renderSection(state, reading)
       selectTab('appearance')
       const styleGroup = screen.getByRole('radiogroup', { name: en.usagePillStyleLabel })
       expect(Array.from(styleGroup.querySelectorAll('[data-pill-border]')).every(node => node.getAttribute('data-pill-border') === 'false')).toBe(true)
       fireEvent.click(screen.getByRole('button', { name: en.usageAppearanceReset }))
-      expect(reading.resetField.mock.calls).toEqual([['appearanceTheme'], ['showSidebarQuota'], ['usagePillStyle'], ['usagePillBorder']])
+      expect(reading.resetField.mock.calls).toEqual([['showSidebarQuota'], ['usagePillStyle'], ['usagePillBorder'], ['usagePillMonthlyBorder']])
       act(() => { store.set({ ...state, writable: false }) })
       expect(screen.getByRole<HTMLButtonElement>('switch', { name: en.showSidebarQuotaLabel }).disabled).toBe(true)
       expect(screen.getByRole<HTMLButtonElement>('switch', { name: en.usagePillBorderLabel }).disabled).toBe(true)
-      for (const radio of within(screen.getByRole('radiogroup', { name: en.appearanceThemeLabel })).getAllByRole<HTMLInputElement>('radio')) {
+      for (const radio of within(screen.getByRole('radiogroup', { name: en.usagePillMonthlyBorderLabel })).getAllByRole<HTMLButtonElement>('radio')) {
         expect(radio.disabled).toBe(true)
       }
       for (const radio of within(styleGroup).getAllByRole<HTMLInputElement>('radio')) {
@@ -176,16 +866,99 @@ describe("settings page and catalog capacities", () => {
     })
 
     it.each((['en', 'zh'] as const).flatMap(locale => [384_000, 65_536, 32_768, undefined].map(maxTokens => ({ locale, maxTokens }))))(
-      'shows read-only catalog capacities in $locale for $maxTokens tokens', ({ locale, maxTokens }) => {
+      'shows catalog capacities beside the editable model budget in $locale for $maxTokens tokens', ({ locale, maxTokens }) => {
         const translate = translator(locale)
         renderSection(stateOf({ models: listing([{ id: 'capacity', name: 'Capacity', contextWindow: 1_000_000, maxTokens }]) }), {}, { locale })
         const details = within(screen.getByRole('region', { name: translate('modelDetails') }))
-        expect(details.getByText(translate('limitsOutput'))).toBeTruthy()
-        expect(details.getByText(maxTokens?.toLocaleString(locale) ?? translate('capacityMissing'))).toBeTruthy()
-        expect(details.getByText((1_000_000).toLocaleString(locale))).toBeTruthy()
-        expect(details.queryByRole('spinbutton')).toBeNull()
+        const capabilities = within(details.getByRole('region', { name: translate('modelCapabilitiesSection') }))
+        expect(capabilities.getByText(translate('limitsOutput'))).toBeTruthy()
+        expect(capabilities.getByText(maxTokens?.toLocaleString(locale) ?? translate('capacityMissing'))).toBeTruthy()
+        expect(capabilities.getByText((1_000_000).toLocaleString(locale))).toBeTruthy()
+        openModelBudgetTab(translate('modelTabBudgetLabel'))
+        expect(details.getByRole('textbox', { name: translate('modelBudgetContextLabel') })).toHaveProperty('value', '')
       },
     )
+
+    it('shows saved per-model context value and marks the model as overridden', () => {
+      renderSection(stateOf({
+        models: listing([{ id: 'capacity', name: 'Capacity', contextWindow: 1_000_000 }]),
+        modelContextWindows: { capacity: 200_000 },
+      }))
+      const details = within(screen.getByRole('region', { name: en.modelDetails }))
+      openModelBudgetTab()
+      const budget = within(details.getByRole('region', { name: en.modelBudgetTitle }))
+      expect(budget.getByLabelText(en.modelBudgetContextLabel)).toHaveProperty('value', '200')
+      const row = within(screen.getByRole('group', { name: en.modelsLabel })).getByRole('button', { name: /Capacity/ })
+      expect(row.textContent).toContain(en.overridden)
+    })
+
+    it('starts model details on overview, summarizes the effective budget, and keeps drafts across detail tabs', () => {
+      renderSection(stateOf({
+        models: listing([{ id: 'capacity', name: 'Capacity', contextWindow: 1_000_000 },
+          { id: 'other', name: 'Other', contextWindow: 200_000 }]),
+        modelContextWindows: { capacity: 200_000 },
+      }))
+      const details = within(screen.getByRole('region', { name: en.modelDetails }))
+      const overviewTab = () => details.getByRole('tab', { name: en.modelTabOverviewLabel })
+      const budgetTab = () => details.getByRole('tab', { name: en.modelTabBudgetLabel })
+      expect(overviewTab().getAttribute('aria-selected')).toBe('true')
+      expect(budgetTab().getAttribute('aria-selected')).toBe('false')
+      expect(details.queryByRole('textbox', { name: en.modelBudgetContextLabel })).toBeNull()
+      expect(details.queryByRole('button', { name: en.modelBudgetSave })).toBeNull()
+
+      const summary = within(details.getByRole('region', { name: en.modelCurrentBudget }))
+      expect(summary.getByText('200K')).toBeTruthy()
+      expect(summary.getByText('1,000K')).toBeTruthy()
+      expect(budgetTab().textContent).toContain(en.overridden)
+
+      fireEvent.click(summary.getByRole('button', { name: en.modelBudgetAdjust }))
+      expect(overviewTab().getAttribute('aria-selected')).toBe('false')
+      expect(budgetTab().getAttribute('aria-selected')).toBe('true')
+      const context = details.getByRole('textbox', { name: en.modelBudgetContextLabel })
+      expect(context).toHaveProperty('value', '200')
+      fireEvent.change(context, { target: { value: '150' } })
+      expect(budgetTab().textContent).toContain(en.modelBudgetUnsaved)
+
+      fireEvent.click(overviewTab())
+      const dirtySummary = within(details.getByRole('region', { name: en.modelCurrentBudget }))
+      expect(dirtySummary.getByText(en.modelBudgetSummaryDirty)).toBeTruthy()
+      expect(dirtySummary.getByText(en.modelBudgetUnsaved)).toBeTruthy()
+      expect(dirtySummary.getByText('200K')).toBeTruthy()
+      fireEvent.click(dirtySummary.getByRole('button', { name: en.modelBudgetContinue }))
+      expect(details.getByRole('textbox', { name: en.modelBudgetContextLabel })).toHaveProperty('value', '150')
+      fireEvent.click(within(screen.getByRole('group', { name: en.modelsLabel })).getByRole('button', { name: /Other/ }))
+      expect(budgetTab().textContent).not.toContain(en.modelBudgetUnsaved)
+      expect(budgetTab().textContent).not.toContain(en.overridden)
+      expect(details.getByRole('textbox', { name: en.modelBudgetContextLabel })).toHaveProperty('value', '')
+    })
+
+    it('moves between detail tabs with roving focus and exposes budget state as a description', () => {
+      renderSection(stateOf({
+        models: listing([{ id: 'capacity', name: 'Capacity', contextWindow: 1_000_000 }]),
+        modelContextWindows: { capacity: 200_000 },
+      }))
+      const details = within(screen.getByRole('region', { name: en.modelDetails }))
+      const overview = details.getByRole('tab', { name: en.modelTabOverviewLabel })
+      const budget = details.getByRole('tab', { name: en.modelTabBudgetLabel })
+      expect(overview.tabIndex).toBe(0)
+      expect(budget.tabIndex).toBe(-1)
+      const flag = within(budget).getByText(en.overridden)
+      expect(budget.getAttribute('aria-describedby')).toBe(flag.id)
+
+      overview.focus()
+      fireEvent.keyDown(overview, { key: 'ArrowRight' })
+      expect(budget.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(budget)
+      expect(budget.tabIndex).toBe(0)
+      expect(overview.tabIndex).toBe(-1)
+
+      fireEvent.keyDown(budget, { key: 'Home' })
+      expect(overview.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(overview)
+      fireEvent.keyDown(overview, { key: 'End' })
+      expect(budget.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(budget)
+    })
 
     it('shows the WebSocket default and stages an HTTP override in advanced settings', () => {
       const reading = actions()
@@ -295,7 +1068,6 @@ describe("settings page and catalog capacities", () => {
 
     it('marks only the tabs that still keep a draft', () => {
       renderSection(stateOf({
-        appearanceTheme: field('classic', { overridden: true }),
         showSidebarQuota: field('true', { overridden: true }),
         usagePillStyle: field('concentric', { overridden: true }),
         usagePillBorder: field('false', { overridden: true }),
@@ -535,9 +1307,12 @@ describe("settings page and catalog capacities", () => {
       renderSection(stateOf({ models: listing([{ id: 'a', name: 'First', contextWindow: 131072 },
         { id: 'b', name: 'Second', contextWindow: 262144 }]) }))
       fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Second' } })
-      expect(screen.getByText('262,144')).toBeTruthy()
-      expect(screen.queryByText('131,072')).toBeNull()
-      expect(screen.queryByRole('spinbutton')).toBeNull()
+      const details = within(screen.getByRole('region', { name: en.modelDetails }))
+      const capabilities = within(details.getByRole('region', { name: en.modelCapabilitiesSection }))
+      expect(capabilities.getByText('262,144')).toBeTruthy()
+      expect(details.queryByText('131,072')).toBeNull()
+      openModelBudgetTab()
+      expect(details.getByRole('textbox', { name: en.modelBudgetContextLabel }).getAttribute('placeholder')).toBe('Default 262.1')
     })
 
     it('keeps the model editor on its own tab', () => {
@@ -762,7 +1537,7 @@ describe("settings page and catalog capacities", () => {
         const input = screen.getByLabelText(label) as HTMLInputElement
         expect(input.type).toBe('number')
         expect(input.step).toBe(String(limit.step))
-        expect(input.min).toBe(String(name === 'retryMaxDelayMs' ? 500 : limit.min))
+        expect(input.min).toBe(String(name === 'retryMaxDelayMs' ? 2_000 : limit.min))
         expect(input.max).toBe(limit.max === undefined ? '' : String(limit.max))
       }
     })
@@ -795,12 +1570,14 @@ describe("settings page and catalog capacities", () => {
         .toEqual(['baseURL', 'showSidebarQuota', 'usageDisplay', 'usagePillBorder', 'usagePillStyle'])
     })
 
-    it('disables retryMaxRetries in the Advanced UI when retryMode is always', () => {
+    it('disables retryMaxRetries and retryStreamClosed in the Advanced UI when retryMode is always', () => {
       renderSection(stateOf({ retryMode: field('always') }))
       openAdvanced()
       const maxRetries = screen.getByLabelText(en.retryMaxRetriesLabel) as HTMLInputElement
       const maxDelay = screen.getByLabelText(en.retryMaxDelayMsLabel) as HTMLInputElement
+      const streamClosed = screen.getByRole('switch', { name: en.retryStreamClosedLabel }) as HTMLButtonElement
       expect(maxRetries.disabled).toBe(true)
+      expect(streamClosed.disabled).toBe(true)
       expect(maxDelay.disabled).toBe(false)
     })
 
@@ -886,11 +1663,17 @@ describe("settings page and catalog capacities", () => {
         openAdvanced()
         const input = () => screen.getByLabelText<HTMLInputElement>(en.proxyURLLabel)
         expect(input().value).toBe(base.proxyURL)
-        for (const value of ['127.0.0.1:7890', 'socks4://localhost:1080', 'http://localhost:7890/path']) {
+        for (const value of ['127.0.0.1:7890', 'socks4://localhost:1080', 'http://localhost:7890/path',
+          'http://127.0.0.1:7890?', 'http://127.0.0.1:7890#', 'http://127.0.0.1:7890?#']) {
           fireEvent.change(input(), { target: { value } })
           expect(input().getAttribute('aria-invalid')).toBe('true')
           expect(screen.getByText(en.proxyURLInvalid)).toBeTruthy()
           expect(screen.getByText<HTMLButtonElement>(en.save).disabled).toBe(true)
+        }
+        for (const encoded of ['http://user:p%3Fss@127.0.0.1:7890', 'http://user:p%23ss@127.0.0.1:7890']) {
+          fireEvent.change(input(), { target: { value: encoded } })
+          expect(input().getAttribute('aria-invalid')).not.toBe('true')
+          expect(screen.getByText<HTMLButtonElement>(en.save).disabled).toBe(false)
         }
         fireEvent.change(input(), { target: { value: 'socks5://localhost:1080' } })
         expect(host.set).not.toHaveBeenCalled()
@@ -1055,6 +1838,145 @@ describe("advanced settings reset", () => {
       expect(screen.getByRole<HTMLButtonElement>('button', { name: en.probeConnection }).disabled).toBe(false)
     } finally { controller.dispose() }
   })
+
+  it('probes DEFAULT_BASE_URL when clearing a saved custom baseURL before saving', async () => {
+    const t = translator()
+    const probe = vi.fn().mockResolvedValue({ ok: true, status: 200, latencyMs: 42, modelCount: 4 })
+    const host = createConfigForm<OpencodeGoSettings>()
+    acceptFormWrites(host)
+    const base: Partial<OpencodeGoSettings> = { baseURL: DEFAULT_BASE_URL, proxyURL: '' }
+    const user: Partial<OpencodeGoSettings> = { baseURL: 'https://custom.example/v1' }
+    host.publish({ status: 'ready', writable: true, value: { ...base, ...user }, base, user })
+    const controller = sectionController(host.form, { readModels: async () => ({ ok: true, value: { models: [], stale: false } }) })
+    try {
+      const injected = controller.inject()
+      render(<OpencodeGoSection {...injected} useOpencodeGo={bindSnapshotSelector(injected.hooks.opencodeGo)} t={t} probeConnection={probe} />)
+      await act(async () => { await Promise.resolve() })
+      fireEvent.click(screen.getByRole('tab', { name: en.settingsTabAdvanced }))
+      fireEvent.change(screen.getByLabelText(en.baseURLLabel), { target: { value: '' } })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: en.probeConnection })) })
+      expect(probe).toHaveBeenCalledWith({ baseURL: DEFAULT_BASE_URL, proxyURL: '' })
+    } finally { controller.dispose() }
+  })
+
+  it('resets retryMaxRetries along with retryMode when resetting defaults under retryMode=always', async () => {
+    const t = translator()
+    const host = createConfigForm<OpencodeGoSettings>()
+    acceptFormWrites(host)
+    const base: Partial<OpencodeGoSettings> = {}
+    host.publish({ status: 'ready', writable: true, value: {}, base, user: {} })
+    const controller = sectionController(host.form, { readModels: async () => ({ ok: true, value: { models: [], stale: false } }) })
+    try {
+      const injected = controller.inject()
+      render(<OpencodeGoSection {...injected} useOpencodeGo={bindSnapshotSelector(injected.hooks.opencodeGo)} t={t} />)
+      await act(async () => { await Promise.resolve() })
+      fireEvent.click(screen.getByRole('tab', { name: en.settingsTabAdvanced }))
+      fireEvent.change(screen.getByLabelText(en.retryMaxRetriesLabel), { target: { value: '9' } })
+      fireEvent.click(screen.getByRole('switch', { name: en.retryStreamClosedLabel }))
+      expect(screen.getByRole('switch', { name: en.retryStreamClosedLabel }).getAttribute('aria-checked')).toBe('false')
+      fireEvent.click(screen.getByRole('radio', { name: en.retryMode_always }))
+      fireEvent.click(screen.getByRole('button', { name: en.advancedResetAll }))
+      expect(screen.getByRole('radio', { name: en.retryMode_normal }).getAttribute('aria-checked')).toBe('true')
+      expect(screen.getByLabelText<HTMLInputElement>(en.retryMaxRetriesLabel).value).toBe('10')
+      expect(screen.getByRole('switch', { name: en.retryStreamClosedLabel }).getAttribute('aria-checked')).toBe('true')
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: en.advancedResetAll }).disabled).toBe(true)
+    } finally { controller.dispose() }
+  })
+
+  it('blocks concurrent writes and locks usageDisplay and model toggles while immediate writes are in flight', async () => {
+    const t = translator()
+    const host = createConfigForm<OpencodeGoSettings>()
+    const gate = Promise.withResolvers<boolean>()
+    host.set.mockReturnValueOnce(gate.promise)
+    host.publish({
+      status: 'ready', writable: true, revision: 2,
+      base: { usageDisplay: 'auto', usagePillBorder: true },
+      user: { usagePillBorder: false },
+      value: { usageDisplay: 'auto', usagePillBorder: false },
+    })
+    const controller = sectionController(host.form, {
+      readModels: async () => ({ ok: true, value: { models: [{ id: 'model-a', name: 'Model A' }], stale: false } }),
+    })
+    try {
+      const injected = controller.inject()
+      render(<OpencodeGoSection {...injected} useOpencodeGo={bindSnapshotSelector(injected.hooks.opencodeGo)} t={t} />)
+      await act(async () => { await Promise.resolve() })
+
+      // Start an immediate write (usageDisplay) and keep it pending.
+      fireEvent.click(screen.getByRole('tab', { name: en.settingsTabAppearance }))
+      const alwaysRadio = screen.getByRole<HTMLButtonElement>('radio', { name: en.usageDisplay_always })
+      fireEvent.click(alwaysRadio)
+      expect(alwaysRadio.disabled).toBe(true)
+
+      // Controller must block concurrent picker / staged saves while immediateSaving > 0.
+      injected.edit('refreshMinutes', '120')
+      await controller.save()
+      await controller.setEnabled(false)
+      await controller.setModelEnabled('model-a', false)
+      await controller.setModelDefaultEffort('model-a', 'high')
+      expect(host.mutate).not.toHaveBeenCalled()
+      expect(host.set).toHaveBeenCalledTimes(1)
+
+      // Model toggles on the Models tab must also be disabled while state.saving is true.
+      fireEvent.click(screen.getByRole('tab', { name: en.settingsTabModels }))
+      const modelSwitchLabel = t('modelVisibleLabel', { name: 'Model A' })
+      await vi.waitFor(() => expect(screen.getByRole('switch', { name: modelSwitchLabel })).toBeTruthy())
+      expect(screen.getByRole<HTMLButtonElement>('switch', { name: modelSwitchLabel }).disabled).toBe(true)
+
+      // Finish the pending immediate write; model switch becomes enabled again.
+      await act(async () => { gate.resolve(true); await Promise.resolve() })
+      expect(screen.getByRole<HTMLButtonElement>('switch', { name: modelSwitchLabel }).disabled).toBe(false)
+    } finally { controller.dispose() }
+  })
+
+  it('validates and writes nested modelDefaultEffort paths including clearing base overrides', async () => {
+    const host = createConfigForm<OpencodeGoSettings>()
+    host.publish({
+      status: 'ready', writable: true, revision: 1,
+      base: { modelDefaultEffort: { alpha: 'low' } },
+      user: {},
+      value: { modelDefaultEffort: { alpha: 'low' } },
+    })
+    const controller = sectionController(host.form, {
+      readModels: async () => ({
+        ok: true,
+        value: {
+          models: [
+            { id: 'alpha', name: 'Alpha', efforts: ['off', 'low', 'high'] },
+            { id: 'beta', name: 'Beta', efforts: ['low', 'high'] },
+            { id: 'missing', name: 'Missing', configurationMissing: true },
+          ],
+          stale: false,
+        },
+      }),
+    })
+    try {
+      controller.loadModels()
+      await vi.waitFor(() => expect(controller.inject().hooks.opencodeGo.getSnapshot().models.status).toBe('ready'))
+
+      // Rejects unsupported effort, unknown model, or configurationMissing model.
+      expect(await controller.setModelDefaultEffort('alpha', 'extreme')).toBe(false)
+      expect(await controller.setModelDefaultEffort('unknown', 'high')).toBe(false)
+      expect(await controller.setModelDefaultEffort('missing', 'high')).toBe(false)
+      expect(host.mutate).not.toHaveBeenCalled()
+
+      // Sets supported effort on a model without a base entry, then unsets it cleanly.
+      expect(await controller.setModelDefaultEffort('beta', 'high')).toBe(true)
+      expect(host.mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['modelDefaultEffort', 'beta'], value: 'high' }], 1)
+      expect(await controller.setModelDefaultEffort('beta', undefined)).toBe(true)
+      expect(host.mutate).toHaveBeenLastCalledWith([{ op: 'unset', path: ['modelDefaultEffort', 'beta'] }], 2)
+
+      // Clearing a model that has a non-empty base effort writes '' so the base value does not shine back through.
+      expect(await controller.setModelDefaultEffort('alpha', undefined)).toBe(true)
+      expect(host.mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['modelDefaultEffort', 'alpha'], value: '' }], 3)
+      expect(controller.inject().hooks.opencodeGo.getSnapshot().modelDefaultEffort).toEqual({ alpha: '' })
+
+      // Failed effort writes report effortFailed without misreporting a model visibility error.
+      host.mutate.mockResolvedValueOnce(false)
+      expect(await controller.setModelDefaultEffort('beta', 'low')).toBe(false)
+      expect(controller.inject().hooks.opencodeGo.getSnapshot()).toMatchObject({ effortFailed: true, pickerFailed: false })
+    } finally { controller.dispose() }
+  })
 })
 
 describe("installed Host locale and theme services", () => {
@@ -1182,7 +2104,7 @@ describe("installed Host locale and theme services", () => {
     expect(screen.getByText(copy.configurationMissing)).toBeTruthy()
     expect(screen.getByRole('button', { name: copy.modelsRefresh })).toBeTruthy()
     expect(screen.getByRole('button', { name: `${copy.usageTitle}: ${copy.usageRollingShort} 0% · ${copy.usageWeekShort} 10% · Work` }).textContent)
-      .toBe(`${copy.usageRollingShort} 0% · ${copy.usageWeekShort} 10% · Work`)
+      .toBe(`${copy.usageRollingShort} 0% · ${copy.usageWeekShort} 10%`)
   }
 
   it.each([
@@ -1249,14 +2171,16 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     return { host, controller, actions, snapshot: actions.hooks.opencodeGo.getSnapshot }
   }
 
-  const immediateFields: ReadonlyArray<readonly [ImmediateTextField, string, string | boolean]> = [
+  const immediateFields: ReadonlyArray<readonly [ImmediateTextField, string, string | boolean | string[]]> = [
     ['usageDisplay', 'always', 'always'],
     ['usagePillStyle', 'concentric', 'concentric'],
+    ['usagePanelStyle', 'tonal', 'tonal'],
     ['usagePillBorder', 'false', false],
-    ['appearanceTheme', 'classic', 'classic'],
+    ['usagePillMonthlyBorder', 'always', 'always'],
     ['showSidebarQuota', 'true', true],
     ['showComposerUsage', 'false', false],
     ['sidebarQuotaStyle', 'gauge', 'gauge'],
+    ['sidebarQuotaModules', '["quota","tabs","content"]', ['quota', 'tabs', 'content']],
     ['showModelMultiplier', 'false', false],
   ]
 
@@ -1272,6 +2196,7 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     ['retryMode', 'normal'],
     ['retryMaxRetries', '8'],
     ['retryMaxDelayMs', '45000'],
+    ['retryStreamClosed', 'false'],
   ]
 
   it('writes every immediate field through settings.set and keeps no draft', async () => {
@@ -1289,7 +2214,6 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     }
     expect(host.set).toHaveBeenCalledTimes(immediateFields.length)
     expect(host.mutate).not.toHaveBeenCalled()
-    expect(snapshot().appliedAppearanceTheme).toBe('classic')
     await controller.save()
     expect(host.mutate).not.toHaveBeenCalled()
   })
@@ -1311,8 +2235,8 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     const retryPolicy = {
       mode: 'normal',
       maxRetries: 8,
-      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
-      backoff: { initialDelayMs: 500, maxDelayMs: 45000, jitterRatio: 0.1 },
+      retryableCodes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+      backoff: { initialDelayMs: 2_000, maxDelayMs: 45000, jitterRatio: 0.2 },
     }
     expect(host.mutate).toHaveBeenCalledExactlyOnceWith(
       [
@@ -1329,7 +2253,7 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     ['usageDisplay', 'neon'],
     ['usagePillStyle', 'neon'],
     ['usagePillBorder', 'maybe'],
-    ['appearanceTheme', 'system'],
+    ['usagePillMonthlyBorder', 'maybe'],
     ['showSidebarQuota', '1'],
   ] as const)('refuses the invalid immediate %s=%s without a draft or a write', async (field, text) => {
     const { host, controller, actions, snapshot } = setup()
@@ -1364,10 +2288,10 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     host.set.mockResolvedValueOnce(false)
     actions.edit('usageDisplay', 'off')
     await vi.waitFor(() => { expect(snapshot().writeFailed).toBe('usageDisplay') })
-    actions.edit('appearanceTheme', 'classic')
+    actions.edit('usagePanelStyle', 'tonal')
     await vi.waitFor(() => { expect(snapshot().saving).toBe(false) })
     expect(snapshot().writeFailed).toBe('usageDisplay')
-    expect(host.form.getSnapshot().user).toMatchObject({ appearanceTheme: 'classic' })
+    expect(host.form.getSnapshot().user).toMatchObject({ usagePanelStyle: 'tonal' })
     actions.edit('usageDisplay', 'always')
     await vi.waitFor(() => { expect(snapshot().writeFailed).toBeUndefined() })
     expect(host.form.getSnapshot().user).toMatchObject({ usageDisplay: 'always' })
@@ -1390,15 +2314,15 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     const { host, actions, snapshot } = setup()
     const pending = Promise.withResolvers<boolean>()
     host.set.mockReturnValueOnce(pending.promise)
-    actions.edit('appearanceTheme', 'classic')
+    actions.edit('usagePanelStyle', 'tonal')
     expect(snapshot().saving).toBe(true)
-    expect(snapshot().appliedAppearanceTheme).toBe('native')
+    expect(snapshot().usagePanelStyle.text).toBe('precision')
     actions.edit('refreshMinutes', '30')
     expect(snapshot()).toMatchObject({ dirty: true, saving: true })
     pending.resolve(true)
     await vi.waitFor(() => { expect(snapshot().saving).toBe(false) })
-    actions.edit('appearanceTheme', 'classic')
-    await vi.waitFor(() => { expect(snapshot().appliedAppearanceTheme).toBe('classic') })
+    actions.edit('usagePanelStyle', 'tonal')
+    await vi.waitFor(() => { expect(snapshot().usagePanelStyle.text).toBe('tonal') })
     expect(host.mutate).not.toHaveBeenCalled()
   })
 
@@ -1410,6 +2334,10 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     expect(host.set).toHaveBeenCalledTimes(2)
     expect(host.mutate).not.toHaveBeenCalled()
     expect(snapshot()).toMatchObject({ dirty: true, invalid: true, baseURL: { invalid: true } })
+    for (const trailing of ['https://opencode.ai/zen/go/v1?', 'https://opencode.ai/inference/go/v1#', 'https://gateway.example/v1?#']) {
+      actions.edit('baseURL', trailing)
+      expect(snapshot()).toMatchObject({ dirty: true, invalid: true, baseURL: { invalid: true } })
+    }
     await controller.save()
     expect(host.mutate).not.toHaveBeenCalled()
     actions.discard()
@@ -1420,12 +2348,12 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
 
   it('resets immediate fields immediately and stages advanced clears for Save', async () => {
     const value = { apiKeyEnv: 'ACCOUNT_A', showModelMultiplier: true, usageDisplay: 'always' as const,
-      showSidebarQuota: true, usagePillStyle: 'concentric' as const, usagePillBorder: false, appearanceTheme: 'classic' as const }
+      showSidebarQuota: true, usagePillStyle: 'concentric' as const, usagePillBorder: false }
     const { host, controller, actions, snapshot } = setup(value)
     const base = { showModelMultiplier: false, usageDisplay: 'auto' as const, showSidebarQuota: true,
-      usagePillStyle: 'badge' as const, usagePillBorder: true, appearanceTheme: 'native' as const }
+      usagePillStyle: 'badge' as const, usagePillBorder: true }
     host.publish({ base, user: value })
-    for (const field of ['showModelMultiplier', 'usageDisplay', 'showSidebarQuota', 'usagePillStyle', 'usagePillBorder', 'appearanceTheme'] as const) {
+    for (const field of ['showModelMultiplier', 'usageDisplay', 'showSidebarQuota', 'usagePillStyle', 'usagePillBorder'] as const) {
       actions.resetField(field)
       expect(host.unset).toHaveBeenLastCalledWith(field)
     }
@@ -1434,13 +2362,13 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
       showModelMultiplier: { text: 'false', overridden: false }, usageDisplay: { text: 'auto' },
       showSidebarQuota: { text: 'true' }, usagePillStyle: { text: 'badge' },
       usagePillBorder: { text: 'true' },
-      appearanceTheme: { text: 'native' }, appliedAppearanceTheme: 'native',
     })
     expect(host.form.getSnapshot().value?.apiKeyEnv).toBe('ACCOUNT_A')
     expect(host.form.getSnapshot().user).toEqual({ apiKeyEnv: 'ACCOUNT_A' })
     host.publish({ base: { refreshMinutes: 60 }, user: { refreshMinutes: 15 } })
     actions.resetField('refreshMinutes')
     expect(host.mutate).not.toHaveBeenCalled()
+    await Promise.resolve()
     await controller.save()
     expect(host.mutate).toHaveBeenLastCalledWith([{ op: 'unset', path: ['refreshMinutes'] }], expect.any(Number))
   })
@@ -1586,6 +2514,26 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     expect(host.form.getSnapshot().user?.retryPolicy).toBeUndefined()
   })
 
+  it('defaults retryStreamClosed to on, persists opt-out in retryableCodes, and unsets retryPolicy when turned back on', async () => {
+    const { host, controller, actions, snapshot } = setup()
+    expect(snapshot().retryStreamClosed).toEqual({ text: 'true', overridden: false, invalid: false })
+
+    actions.edit('retryStreamClosed', 'false')
+    expect(snapshot().retryStreamClosed).toEqual({ text: 'false', overridden: true, invalid: false })
+    await controller.save()
+    expect(host.form.getSnapshot().user?.retryPolicy).toEqual({
+      mode: 'normal',
+      maxRetries: 10,
+      retryableCodes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
+      backoff: { initialDelayMs: 2_000, maxDelayMs: 10_000, jitterRatio: 0.2 },
+    })
+
+    actions.edit('retryStreamClosed', 'true')
+    await controller.save()
+    expect(host.mutate).toHaveBeenLastCalledWith([{ op: 'unset', path: ['retryPolicy'] }], 1)
+    expect(host.form.getSnapshot().user?.retryPolicy).toBeUndefined()
+  })
+
   it('projects the Host namespace status through loading, ready and unavailable', () => {
     const host = createConfigForm<OpencodeGoSettings>()
     const controller = sectionController(host.form)
@@ -1649,12 +2597,14 @@ describe('typed ConfigForm immediate writes and advanced drafts', () => {
     host.publish({ base: { usageDisplay: 'auto', transport: 'http' }, user: value })
     actions.edit('usageDisplay', 'off')
     expect(host.set).toHaveBeenLastCalledWith('usageDisplay', 'off')
+    await Promise.resolve()
     actions.edit('transport', 'http')
     expect(host.set).toHaveBeenCalledTimes(1)
     await controller.save()
     expect(host.form.getSnapshot().value).toMatchObject({ apiKeyEnv: 'ACCOUNT_A', usageDisplay: 'off', transport: 'http' })
     actions.resetField('usageDisplay')
     expect(host.unset).toHaveBeenLastCalledWith('usageDisplay')
+    await Promise.resolve()
     actions.resetField('transport')
     await controller.save()
     expect(snapshot().usageDisplay.text).toBe('auto')
@@ -1690,13 +2640,15 @@ describe('client registration and remote lifecycle', () => {
           deferredAnalytics.push(() => install(ctx))
           return
         }
-        if (!guardAccountNamespace || services.includes('remote.opencodeGoAccounts')) {
+        const guarded = new Set<string>()
+        if (guardAccountNamespace && !services.includes('remote.opencodeGoAccounts')) guarded.add('opencodeGoAccounts')
+        if (guarded.size === 0) {
           install(ctx)
           return
         }
         const remote = new Proxy(ctx.remote, {
           get(target, key, receiver) {
-            if (key === 'opencodeGoAccounts') throw new Error('cannot get property "remote.opencodeGoAccounts" without inject')
+            if (typeof key === 'string' && guarded.has(key)) throw new Error(`cannot get property "remote.${key}" without inject`)
             return Reflect.get(target, key, receiver)
           },
         })
@@ -1732,7 +2684,7 @@ describe('client registration and remote lifecycle', () => {
       groups: [], failures: [], status: 'ready', error: null })
     const window = { status: 'ok', percent: 10, resetsAt: '2026-12-01T00:00:00Z' }
     const read = vi.fn(async () => ({ ok: true, value: { rolling: window, weekly: window, monthly: window } }))
-    Object.assign(harness.ctx, { sessions: { subagentAddress: () => undefined }, modelDirectories: { directoryFor: () => ({ store: directory }) } })
+    Object.assign(harness.ctx, { modelDirectories: { directoryFor: () => ({ store: directory }) } })
     Object.assign(harness.ctx.remote, { opencodeGoUsage: { read, readAccount: read } })
     apply(harness.ctx as never)
     const entries = harness.slotsRegister.mock.calls as unknown as Array<[{ id: string; inject: (session: string) => UsagePillProps }]>
@@ -1763,48 +2715,6 @@ describe('client registration and remote lifecycle', () => {
     expect(harness.settings.listenerCount()).toBe(0)
   })
 
-  it('attaches to main chats even with quota hidden, skips subagents and releases on unmount', async () => {
-    const harness = clientHarness()
-    const provider = 'dsh-opencode-go'
-    const current = { provider, model: 'alpha' }
-    const models = [{ id: 'alpha', name: 'Alpha', reasoning: { efforts: [{ id: 'high', name: 'High' }] } }]
-    const directory = {
-      store: createSnapshotStore<ModelDirectoryState>({
-        current, groups: [{ id: provider, name: 'Go', models }], routable: true,
-        status: 'ready', error: null, failures: [], pending: null,
-      }),
-      select: vi.fn(async () => ({ ok: true, value: undefined })),
-    }
-    const original = directory.select
-    Object.assign(harness.ctx, {
-      sessions: { subagentAddress: (id: string) => id === 'child' ? { mode: 'continuable' } : undefined },
-      modelDirectories: { directoryFor: () => directory },
-    })
-    harness.settings.publish({ status: 'ready', writable: true, value: {
-      usageDisplay: 'off', showSidebarQuota: false, showComposerUsage: false,
-    } })
-    apply(harness.ctx as never)
-    const entries = harness.slotsRegister.mock.calls as unknown as Array<[
-      { id: string; inject: (id: string) => UsagePillProps }, React.ComponentType<UsagePillProps>,
-    ]>
-    const [seat, Composer] = entries.find(([entry]) => entry.id === 'opencode-go-usage')!
-    try {
-      const child = render(<Composer {...seat.inject('child')} />)
-      expect(directory.select).toBe(original)
-      child.unmount()
-      const main = render(<Composer {...seat.inject('main')} />)
-      expect(directory.select).not.toBe(original)
-      await directory.select({ ...current, reasoningEffort: 'high' })
-      expect(reasoningMemory.get('alpha')).toBe('high')
-      main.unmount()
-      expect(directory.select).toBe(original)
-    } finally {
-      cleanup()
-      reasoningMemory.clear()
-      await harness.dispose()
-    }
-  })
-
   it('declares only the client services the browser half actually uses', async () => {
     const harness = conversationHarness()
     try {
@@ -1813,7 +2723,7 @@ describe('client registration and remote lifecycle', () => {
       expect(nested).toEqual([
         'configForms,remote.opencodeGoAccounts,remote.opencodeGoModels,remote.opencodeGoUsage',
         'layout',
-        'modelDirectories,sessions',
+        'modelDirectories',
         'remote.opencodeGoAnalytics',
         'remote.opencodeGoSessionUsage',
       ].sort())
@@ -1908,7 +2818,7 @@ describe('client registration and remote lifecycle', () => {
     const sample = { status: 'ok', percent: 10, resetsAt: '2026-12-01T00:00:00Z' }
     const quota = { rolling: sample, weekly: sample, monthly: sample }
     const read = vi.fn(async () => ({ ok: true, value: quota }))
-    Object.assign(harness.ctx, { sessions: {}, modelDirectories: { directoryFor: vi.fn(() => ({ store: directory })) } })
+    Object.assign(harness.ctx, { modelDirectories: { directoryFor: vi.fn(() => ({ store: directory })) } })
     Object.assign(harness.ctx.remote, { session: {}, opencodeGoUsage: { read } })
     apply(harness.ctx as never)
     const registrations = harness.slotsRegister.mock.calls as unknown as Array<[{ id: string; inject: (sessionId: string) => UsagePillProps }]>
@@ -1964,7 +2874,7 @@ describe('client registration and remote lifecycle', () => {
     await expect(props.describeCredentials!(['ACCOUNT_A'])).rejects.toThrow('credentials unavailable')
     let view!: ReturnType<typeof render>
     await act(async () => { view = render(<SidebarQuota {...props} wide />) })
-    expect(screen.getByText('OpenCode Go')).toBeTruthy()
+    expect(screen.getByTitle(en.usageTitle).querySelector('svg')).toBeTruthy()
     expect(readAccount).toHaveBeenCalledExactlyOnceWith('ACCOUNT_A')
     fireEvent.click(screen.getByRole('button', { name: `${en.sidebarChooseAccount}: Primary` }))
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Backup' })) })
@@ -2048,7 +2958,7 @@ describe('client registration and remote lifecycle', () => {
     const read = vi.fn(async () => ({ ok: true, value: { rolling: quota, weekly: quota, monthly: quota } }))
     const transport = sessionTransport()
     const { selectSession } = transport.accounts
-    Object.assign(harness.ctx, { sessions: { subagentAddress: () => undefined }, modelDirectories: { directoryFor: () => ({ store: directory }) } })
+    Object.assign(harness.ctx, { modelDirectories: { directoryFor: () => ({ store: directory }) } })
     Object.assign(harness.ctx.remote, { $stream: transport.$stream })
     Object.assign(harness.ctx.remote.opencodeGoAccounts, transport.accounts)
     Object.assign(harness.ctx.remote, { opencodeGoUsage: { read, readAccount: read } })

@@ -1,7 +1,16 @@
 import { diagnosticURL } from './redaction.ts'
+import { MODULES } from '../shared/quota-layout.ts'
 import z from '@deepseek-ai/schemastery'
-import { installProfileMigrations, migrateGatewayBaseURL, removeRetiredSettings } from './migrations.ts'
-import { RetryPolicySchema, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { installProfileMigrations, isRecord, migrateGatewayBaseURL, removeRetiredSettings } from './migrations.ts'
+import {
+  RETRY_CODE_CHOICES,
+  resolveRetryPolicy,
+  type AlwaysRetryPolicyConfig,
+  type BackoffConfig,
+  type NormalRetryPolicyConfig,
+  type RetryPolicyConfig,
+} from '@deepseek-ai/dsh-llm'
+import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { SETTING_LIMITS, type NumericFieldLimit, type NumericSetting } from '../shared/setting-limits.ts'
 import {
   DEFAULT_BASE_URL,
@@ -10,21 +19,28 @@ import {
   USAGE_DISPLAY_MODES,
   DEFAULT_USAGE_PILL_STYLE,
   USAGE_PILL_STYLES,
+  DEFAULT_USAGE_PANEL_STYLE,
+  USAGE_PANEL_STYLES,
   DEFAULT_USAGE_PILL_BORDER,
+  USAGE_PILL_MONTHLY_BORDER_MODES,
+  DEFAULT_USAGE_PILL_MONTHLY_BORDER,
   DEFAULT_SHOW_MODEL_MULTIPLIER,
   DEFAULT_SHOW_SIDEBAR_QUOTA,
   DEFAULT_SHOW_COMPOSER_USAGE,
   DEFAULT_SIDEBAR_QUOTA_STYLE,
   SIDEBAR_QUOTA_STYLES,
-  DEFAULT_OPENCODE_GO_THEME,
-  OPENCODE_GO_THEMES,
   ACCOUNT_REF_PATTERN,
   DEFAULT_ACCOUNT_REF,
   MAX_ACCOUNTS,
+  resolveGoBackoff,
+  resolveGoRetryPolicyInput,
+  DEFAULT_RETRY_MAX_RETRIES,
+  DEFAULT_RETRYABLE_CODES,
   defaultGoRetryPolicy,
   type OpencodeGoConfig,
   assertProxyURL,
   assertAccounts,
+  hasQueryOrFragment,
   assertProtocolOverrides,
 } from '../shared/contracts.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -40,6 +56,26 @@ function numericSetting(name: NumericSetting) {
   return field
 }
 
+const goBackoffSchema: z<BackoffConfig> = z.object({
+  initialDelayMs: z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS),
+  maxDelayMs: z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS),
+  jitterRatio: z.number().min(0).max(1),
+}).default(resolveGoBackoff())
+
+const goRetryPolicySchema: z<RetryPolicyConfig> = z.union([
+  z.object({
+    mode: z.const('normal').required(),
+    maxRetries: z.number().step(1).min(0).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_RETRY_MAX_RETRIES),
+    retryableCodes: z.array(z.union([...RETRY_CODE_CHOICES.map(code => z.const(code)), z.string().min(1)]))
+      .min(1).default([...DEFAULT_RETRYABLE_CODES]),
+    backoff: goBackoffSchema,
+  }) as z<NormalRetryPolicyConfig>,
+  z.object({
+    mode: z.const('always').required(),
+    backoff: goBackoffSchema,
+  }) as z<AlwaysRetryPolicyConfig>,
+])
+
 const fields = {
   enabled: z.boolean().default(true)
     .description({ zh: '启用 OpenCode Go（在对话模型选择器中显示 Go 模型）', en: 'Enable OpenCode Go (show Go models in conversations)' } as never),
@@ -47,27 +83,36 @@ const fields = {
     z.const('websocket').description({ zh: 'WebSocket（优先）', en: 'WebSocket' } as never),
     z.const('http').description({ zh: 'HTTP', en: 'HTTP' } as never),
   ]).default(DEFAULT_TRANSPORT)
-    .description({ zh: '传输协议（优先 WebSocket，不支持或失败时自动回退 HTTP）', en: 'Transport (prefer WebSocket; fall back to HTTP on failure)' } as never),
+    .description({ zh: '传输协议（仅官方 Go 网关的 Responses 会话可用 WebSocket，其余使用 HTTP）', en: 'Transport (WebSocket is available only for Responses sessions on the official Go gateway)' } as never),
   sidebarEntry: z.boolean().default(false),
   usageDisplay: z.union(USAGE_DISPLAY_MODES.map(mode => z.const(mode))).default(DEFAULT_USAGE_DISPLAY),
   showSidebarQuota: z.boolean().default(DEFAULT_SHOW_SIDEBAR_QUOTA),
   showComposerQuota: z.boolean().default(true)
     .description({ zh: '输入框上方显示额度条（常驻显示当前账号 5h / 周 / 月已用）', en: 'Keep the Go quota above the composer' } as never),
   showComposerUsage: z.boolean().default(DEFAULT_SHOW_COMPOSER_USAGE),
+  sidebarQuotaModules: z.array(z.union(MODULES.map(id => z.const(id)))).default([]),
   sidebarQuotaStyle: z.union(SIDEBAR_QUOTA_STYLES.map(style => z.const(style))).default(DEFAULT_SIDEBAR_QUOTA_STYLE),
   showModelMultiplier: z.boolean().default(DEFAULT_SHOW_MODEL_MULTIPLIER),
   usagePillStyle: z.union(USAGE_PILL_STYLES.map(style => z.const(style)))
     .default(DEFAULT_USAGE_PILL_STYLE),
+  usagePanelStyle: z.union(USAGE_PANEL_STYLES.map(style => z.const(style)))
+    .default(DEFAULT_USAGE_PANEL_STYLE),
   usagePillBorder: z.boolean().default(DEFAULT_USAGE_PILL_BORDER),
-  appearanceTheme: z.union(OPENCODE_GO_THEMES.map(theme => z.const(theme))).default(DEFAULT_OPENCODE_GO_THEME),
+  usagePillMonthlyBorder: z.union(USAGE_PILL_MONTHLY_BORDER_MODES.map(mode => z.const(mode))).default(DEFAULT_USAGE_PILL_MONTHLY_BORDER),
   autoEnableNewModels: z.boolean().default(true),
   knownModelIds: z.array(z.string().required()).default([]),
   deferredModelIds: z.array(z.string().required()).default([]),
   modelVisibility: z.dict(z.boolean().required()).default({}),
+  modelDefaultEffort: z.dict(z.string().required()).default({}),
+  modelContextWindows: z.dict(z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)).default({}),
   // One experimental override, keyed by the single model the translated route is
   // verified for: `openai-responses` forces it, null or absence follows the catalog.
-  protocolOverrides: z.dict(z.union([z.const(null), z.const('openai-responses')]).required()).default({}),
+  // No `.required()` on the member: schemastery's required() rejects null, and null
+  // is the stored value for "auto".
+  protocolOverrides: z.dict(z.union([z.const(null), z.const('openai-responses')])).default({}),
   apiKeyEnv: z.string().role('credential-ref').pattern(ACCOUNT_REF_PATTERN).default(DEFAULT_ACCOUNT_REF),
+  accountMode: z.union([z.const('single'), z.const('smart')]),
+  singleAccountId: z.string().max(128),
   accounts: z.array(z.object({
     id: z.string().required(), name: z.string().required(),
     apiKeyEnv: z.string().role('credential-ref').pattern(ACCOUNT_REF_PATTERN).required(),
@@ -76,7 +121,7 @@ const fields = {
   baseURL: z.string().default(DEFAULT_BASE_URL)
     .description({ zh: 'Go 网关地址（官方网关自动匹配端点，自定义网关填前缀）', en: 'Go gateway URL (official endpoints auto-selected)' } as never),
   proxyURL: z.string().default('')
-    .description({ zh: '代理地址（支持 HTTP(S) / SOCKS5，留空直连）', en: 'Proxy address (HTTP(S) or SOCKS5; empty for direct)' } as never),
+    .description({ zh: 'HTTP(S) / SOCKS5 代理地址。留空沿用宿主网络设置，插件不自动读取 Windows 系统代理。', en: 'HTTP(S) or SOCKS5 proxy address. Blank uses host networking. The plugin does not read Windows proxy settings automatically.' } as never),
   refreshMinutes: numericSetting('refreshMinutes')
     .description({ zh: '目录缓存（分钟；模型目录本地缓存时长）', en: 'Catalog cache (minutes)' } as never),
   streamIdleTimeoutMs: numericSetting('streamIdleTimeoutMs')
@@ -85,7 +130,7 @@ const fields = {
     .description({ zh: '请求准备超时（路由、凭据与附件准备上限）', en: 'Request preparation timeout' } as never),
   requestTimeoutMs: numericSetting('requestTimeoutMs')
     .description({ zh: '请求总超时（含重试与账号回退的整体上限）', en: 'Request timeout' } as never),
-  retryPolicy: RetryPolicySchema.default(defaultGoRetryPolicy()),
+  retryPolicy: goRetryPolicySchema.default(defaultGoRetryPolicy()),
 }
 
 export const PlainConfig: z<Partial<OpencodeGoConfig>, OpencodeGoConfig> = z.object(fields)
@@ -95,9 +140,10 @@ export const DEFAULT_CONFIG: Readonly<OpencodeGoConfig> = PlainConfig()
 export type LiveConfig = { [K in keyof OpencodeGoConfig]-?: { get(): OpencodeGoConfig[K] } }
 
 const DSH_GO_HIDDEN_FIELDS = new Set<keyof typeof fields>([
-  'sidebarEntry', 'usageDisplay', 'showSidebarQuota', 'showComposerUsage', 'sidebarQuotaStyle', 'showModelMultiplier',
-  'usagePillStyle', 'usagePillBorder', 'appearanceTheme',
-  'apiKeyEnv', 'accounts', 'autoEnableNewModels', 'knownModelIds', 'deferredModelIds', 'modelVisibility',
+  'sidebarEntry', 'usageDisplay', 'showSidebarQuota', 'showComposerUsage', 'sidebarQuotaStyle', 'sidebarQuotaModules', 'showModelMultiplier',
+  'usagePillStyle', 'usagePanelStyle', 'usagePillBorder', 'usagePillMonthlyBorder',
+  'apiKeyEnv', 'accountMode', 'singleAccountId', 'accounts', 'autoEnableNewModels', 'knownModelIds', 'deferredModelIds', 'modelVisibility',
+  'modelDefaultEffort', 'modelContextWindows',
   'retryPolicy',
 ])
 
@@ -130,7 +176,7 @@ export function assertBaseURL(raw: string): string {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
     throw new Error(`llm-opencode-go: baseURL "${display}" must be http or https`)
   }
-  if (url.search.length > 0 || url.hash.length > 0) {
+  if (hasQueryOrFragment(url)) {
     throw new Error(`llm-opencode-go: baseURL "${display}" must not carry a query or fragment`)
   }
   const normalized = url.toString().replace(/\/+$/, '')
@@ -148,9 +194,19 @@ export function validateGoConfig(value: OpencodeGoConfig): void {
   assertProxyURL(value.proxyURL)
   assertApiKeyEnv(value.apiKeyEnv)
   assertAccounts(value.accounts)
+  for (const [id, contextWindow] of Object.entries(value.modelContextWindows ?? {})) {
+    if (id.length === 0 || id.length > 512 || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) {
+      throw new Error(`llm-opencode-go: modelContextWindows has an invalid entry for "${id.slice(0, 64)}"`)
+    }
+  }
+  for (const [id, effort] of Object.entries(value.modelDefaultEffort ?? {})) {
+    if (id.length === 0 || id.length > 512 || typeof effort !== 'string' || effort.length > 64 || /[\r\n\0]/.test(effort)) {
+      throw new Error(`llm-opencode-go: modelDefaultEffort has an invalid entry for "${id.slice(0, 64)}"`)
+    }
+  }
   assertProtocolOverrides(value.protocolOverrides)
   if (value.retryPolicy !== undefined) {
-    resolveRetryPolicy(value.retryPolicy, 'llm-opencode-go.retryPolicy')
+    resolveRetryPolicy(resolveGoRetryPolicyInput(value.retryPolicy), 'llm-opencode-go.retryPolicy')
   }
 }
 
@@ -159,10 +215,10 @@ export function installHostSettings(ctx: Context): void {
   ctx.on('internal/config', (fiber, next) => {
     const value = next()
     if (fiber !== ctx.fiber) return value
-    const raw = value as { apiKeyEnv?: unknown; baseURL?: unknown }
+    const raw = isRecord(value) ? value : {}
     if (typeof raw.apiKeyEnv === 'string') assertApiKeyEnv(raw.apiKeyEnv)
-    validateGoConfig(PlainConfig(value))
-    let migrated = removeRetiredSettings(value as Record<string, unknown>)
+    validateGoConfig(PlainConfig(raw))
+    let migrated = removeRetiredSettings(raw)
     if (typeof raw.baseURL === 'string') {
       const nextBase = migrateGatewayBaseURL(raw.baseURL)
       if (nextBase !== raw.baseURL) migrated = { ...migrated, baseURL: nextBase }

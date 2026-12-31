@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { UsagePage } from '../../src/client/pages/UsagePage.tsx'
 import { GoPage, SettingsPage } from '../../src/client/pages/Page.tsx'
 import { OverviewPage } from '../../src/client/pages/OverviewPage.tsx'
@@ -19,7 +20,7 @@ import {
   pagePropsOf,
   pageShellOf,
   pageStateOf,
-  readersOf, testUsageStore,
+  readersOf, testUsageStore, openModelBudgetTab, openModelPreferences,
 } from '../support/client.ts'
 
 const ACCOUNT = { id: 'primary', name: 'Primary', apiKeyEnv: 'OPENCODE_API_KEY' } as const
@@ -77,7 +78,7 @@ describe('console page foundation', () => {
   })
 
   it('mounts the shared dashboard as a page surface, not a dialog', async () => {
-    const state = pageStateOf({ appliedAppearanceTheme: 'classic' })
+    const state = pageStateOf({})
     state.accounts = { ...state.accounts, entries: [{ id: 'primary', name: 'Primary', apiKeyEnv: 'OPENCODE_API_KEY' }] }
     const props = pagePropsOf({ state })
     const { container } = render(<UsagePage {...props} />)
@@ -85,7 +86,7 @@ describe('console page foundation', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     const dashboard = container.querySelector('[data-variant="page"]') as HTMLElement
     expect(dashboard).not.toBeNull()
-    expect(dashboard.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.classic.light.bg)
+    expect(dashboard.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.light.bg)
     expect(props.actions.readers!.readAnalytics).toHaveBeenCalledWith(
       expect.objectContaining({ accountRef: 'OPENCODE_API_KEY', range: '30d' }),
       expect.any(AbortSignal),
@@ -119,7 +120,6 @@ describe('console page shell', () => {
   it('renders the brand header and the seven tabs with Overview selected', () => {
     renderShell()
     expect(screen.getByRole('heading', { level: 1, name: en.pageTitle })).toBeTruthy()
-    expect(screen.getByText(en.pageSubtitle)).toBeTruthy()
     expect(screen.getByTitle(en.pageStatusOn)).toBeTruthy()
     const tablist = screen.getByRole('tablist', { name: en.pageTabsLabel })
     const tabs = within(tablist).getAllByRole('tab') as HTMLButtonElement[]
@@ -162,7 +162,7 @@ describe('console page shell', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: en.tabAppearance }))
     expect(pageTabStore.getSnapshot()).toBe('appearance')
-    expect(screen.getByText(en.appearanceThemeLabel)).toBeTruthy()
+    expect(screen.getByText(en.appearanceGroupComposer)).toBeTruthy()
     expect(screen.queryByText(en.groupConnection)).toBeNull()
 
     fireEvent.click(screen.getByRole('tab', { name: en.tabAdvanced }))
@@ -190,7 +190,7 @@ describe('console page shell', () => {
     expect(screen.getByText(en.poolHint)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: en.overviewManageAccounts }))
     expect(pageTabStore.getSnapshot()).toBe('accounts')
-    fireEvent.click(screen.getByRole('switch', { name: /Enable account Research/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /Enable account Research/ }))
     expect(toggle).toHaveBeenCalledExactlyOnceWith(RESEARCH.apiKeyEnv, false)
   })
 
@@ -287,7 +287,6 @@ describe('console page shell', () => {
     act(() => {
       shell.store.set(pageStateOf({
         usageDisplay: field('off'),
-        appearanceTheme: field('classic'),
         modelVisibility: { [GO_MODEL.id]: false },
       }))
     })
@@ -322,7 +321,7 @@ describe('console page shell', () => {
     const shell = pageShellOf({ state: { models: modelsOf([GO_MODEL]), accounts: accountsStateOf([ACCOUNT]) } })
     render(<GoPage {...shell} />)
     fireEvent.click(screen.getByRole('tab', { name: en.tabAppearance }))
-    act(() => { shell.store.set(pageStateOf({ writeFailed: 'appearanceTheme' })) })
+    act(() => { shell.store.set(pageStateOf({ writeFailed: 'usagePillStyle' })) })
     expect(screen.getByRole('alert').textContent).toBe(en.immediateWriteFailed)
     fireEvent.click(screen.getByRole('tab', { name: en.tabModels }))
     expect(screen.queryByText(en.immediateWriteFailed)).toBeNull()
@@ -331,7 +330,8 @@ describe('console page shell', () => {
   it('renders nothing when one required inject seat is missing', () => {
     const required = [
       'useOpencodeGo', 't', 'edit', 'resetField', 'save', 'discard',
-      'loadModels', 'setEnabled', 'setSidebarEntry', 'setAutoEnableNewModels', 'setModelEnabled', 'loadAccounts', 'addAccount',
+      'loadModels', 'setEnabled', 'setSidebarEntry', 'setAutoEnableNewModels', 'setModelEnabled',
+      'setModelDefaultEffort', 'setModelContextWindow', 'loadAccounts', 'addAccount',
       'renameAccount', 'removeAccount', 'setAccountEnabled', 'refreshPool',
       'replaceAccountKey',
     ]
@@ -346,10 +346,10 @@ describe('console page shell', () => {
   })
 
   it('paints the theme tokens and names the disabled service', () => {
-    const { view } = renderShell({ state: { enabled: false, appliedAppearanceTheme: 'classic' } })
+    const { view } = renderShell({ state: { enabled: false } })
     const root = view.container.querySelector('[data-opencode-go-page]') as HTMLElement
     expect(root).not.toBeNull()
-    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.classic.light.bg)
+    expect(root.style.getPropertyValue('--go-bg')).toBe(GO_THEME_TOKENS.light.bg)
     expect(screen.getByTitle(en.pageStatusOff)).toBeTruthy()
   })
 
@@ -450,19 +450,31 @@ describe('console sub-pages', () => {
   it('supports local account previews and 0-account onboarding', async () => {
     const go = vi.fn()
     const multiProps = pagePropsOf({
-      state: { accounts: accountsStateOf([ACCOUNT, RESEARCH]) },
+      state: { accounts: accountsStateOf([ACCOUNT, { ...RESEARCH, enabled: false }]) },
       go,
     })
     const { unmount } = render(<OverviewPage {...multiProps} />)
     const switcher = screen.getByLabelText<HTMLSelectElement>(en.poolPreview)
+    expect(switcher.options[1]?.textContent).toBe(`${RESEARCH.name} (${en.poolOff})`)
     fireEvent.change(switcher, { target: { value: RESEARCH.apiKeyEnv } })
     expect(switcher.value).toBe(RESEARCH.apiKeyEnv)
     expect(multiProps.actions.setAccountEnabled).not.toHaveBeenCalled()
-    await waitFor(() => expect(multiProps.actions.readers!.readAnalytics).toHaveBeenLastCalledWith(
+    expect(screen.getByText(en.poolOff)).toBeTruthy()
+    unmount()
+
+    const enabledMultiProps = pagePropsOf({
+      state: { accounts: accountsStateOf([ACCOUNT, RESEARCH]) },
+      go,
+    })
+    const enabledView = render(<OverviewPage {...enabledMultiProps} />)
+    const enabledSwitcher = screen.getByLabelText<HTMLSelectElement>(en.poolPreview)
+    fireEvent.change(enabledSwitcher, { target: { value: RESEARCH.apiKeyEnv } })
+    expect(enabledSwitcher.value).toBe(RESEARCH.apiKeyEnv)
+    await waitFor(() => expect(enabledMultiProps.actions.readers!.readAnalytics).toHaveBeenLastCalledWith(
       { accountRef: RESEARCH.apiKeyEnv, range: 'today' }, expect.any(AbortSignal),
     ))
 
-    unmount()
+    enabledView.unmount()
 
     render(<OverviewPage {...pagePropsOf({ state: { accounts: accountsStateOf([]) }, go })} />)
     expect(screen.getByText(en.overviewOnboardTitle)).toBeTruthy()
@@ -475,7 +487,7 @@ describe('console sub-pages', () => {
       state: { usageDisplay: field('off'), usagePillStyle: field('concentric') },
     })
     const { container } = render(<SettingsPage tab="appearance" {...props} />)
-    expect(screen.getByText(en.appearanceGroupTheme)).toBeTruthy()
+    expect(screen.getByText(en.appearanceGroupPicker)).toBeTruthy()
     expect(screen.getByText(en.appearanceGroupComposer)).toBeTruthy()
     expect(screen.getByText(en.appearanceGroupWorkspace)).toBeTruthy()
     expect(container.querySelector('[data-appearance-sandbox]')).not.toBeNull()
@@ -486,6 +498,7 @@ describe('console sub-pages', () => {
   it('wires the provider switch', () => {
     const props = pagePropsOf({ state: { accounts: accountsStateOf([ACCOUNT]) } })
     render(<OverviewPage {...props} />)
+    expect(screen.queryByText(en.enabledHint)).toBeNull()
     expect(props.actions.loadAccounts).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('switch', { name: en.enabledLabel }))
     expect(props.actions.setEnabled).toHaveBeenCalledWith(false)
@@ -529,11 +542,13 @@ describe('console sub-pages', () => {
     const props = pagePropsOf({ state: { models: modelsOf([GO_MODEL]) } })
     render(<SettingsPage tab="models" {...props} />)
     expect(screen.getAllByText(GO_MODEL.name)).toHaveLength(2)
-    expect(screen.queryByRole('spinbutton')).toBeNull()
+    openModelBudgetTab()
+    expect(screen.getByRole('textbox', { name: en.modelBudgetContextLabel })).toBeTruthy()
     expect(screen.queryByText('The gateway supplies model details and limits. Visibility is saved in your settings.')).toBeNull()
     expect(screen.getByText(en.visibilityHint)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: en.modelsRefresh }))
     expect(props.actions.loadModels).toHaveBeenCalledTimes(1)
+    openModelPreferences()
     fireEvent.click(screen.getByRole('switch', { name: en.autoEnableNewModels }))
     expect(props.actions.setAutoEnableNewModels).toHaveBeenCalledWith(false)
     const visible = en.modelVisibleLabel.replace('{name}', GO_MODEL.name)
@@ -556,11 +571,12 @@ describe('console sub-pages', () => {
     const list = screen.getByRole('group', { name: en.modelsLabel })
     expect(within(list).getAllByRole('switch')).toHaveLength(35)
     const details = screen.getByRole('region', { name: en.modelDetails })
-    details.scrollTop = 180
-    expect(details.scrollTop).toBe(180)
+    const detailScroll = details.querySelector<HTMLElement>('[data-model-detail-scroll]')!
+    detailScroll.scrollTop = 180
+    expect(detailScroll.scrollTop).toBe(180)
     fireEvent.click(within(list).getByRole('button', { name: 'Model 25' }))
     expect(within(details).getByRole('heading', { level: 3, name: 'Model 25' })).toBeTruthy()
-    expect(details.scrollTop).toBe(0)
+    expect(detailScroll.scrollTop).toBe(0)
 
     list.scrollTop = 240
     expect(list.scrollTop).toBe(240)
@@ -571,23 +587,21 @@ describe('console sub-pages', () => {
   it('renders only the appearance controls with their live actions', () => {
     const props = pagePropsOf({
       state: {
-        appearanceTheme: field('native', { overridden: true }),
+        usagePillStyle: field('badge', { overridden: true }),
       },
     })
     render(<SettingsPage tab="appearance" {...props} />)
-    expect(screen.getByText(en.appearanceThemeLabel)).toBeTruthy()
-    expect(screen.getByText(en.appearanceTheme_native)).toBeTruthy()
+    expect(screen.getByText(en.appearanceGroupComposer)).toBeTruthy()
+    expect(screen.queryByRole('radio', { name: /Classic|DSH Native/ })).toBeNull()
     expect(screen.getByText(en.showSidebarQuotaLabel)).toBeTruthy()
     expect(screen.getByText(en.showComposerUsageLabel)).toBeTruthy()
-    expect(screen.getByText(en.sidebarQuotaStyleLabel)).toBeTruthy()
+    expect(screen.queryByText(en.editor_current)).toBeNull()
     expect(screen.getByText(en.usagePillStyleLabel)).toBeTruthy()
     expect(screen.getByText(en.usagePillBorderLabel)).toBeTruthy()
     expect(screen.getByText(en.usageDisplayLabel)).toBeTruthy()
     expect(screen.queryByText(en.groupConnection)).toBeNull()
     expect(screen.queryByLabelText(en.baseURLLabel)).toBeNull()
     expect(screen.queryByText(en.advancedSaveHint)).toBeNull()
-    fireEvent.click(screen.getByRole('radio', { name: en.appearanceTheme_classic }))
-    expect(props.actions.edit).toHaveBeenCalledWith('appearanceTheme', 'classic')
     const usageModes = screen.getByRole('radiogroup', { name: en.usageDisplayLabel })
     fireEvent.click(within(usageModes).getByRole('radio', { name: en.usageDisplay_off }))
     expect(props.actions.edit).toHaveBeenCalledWith('usageDisplay', 'off')
@@ -597,16 +611,25 @@ describe('console sub-pages', () => {
       fireEvent.click(within(styleGroup).getByRole('radio', { name: en[`usagePillStyle_${style}`] }))
       expect(props.actions.edit).toHaveBeenLastCalledWith('usagePillStyle', style)
     }
-    const quotaStyleGroup = screen.getByRole('radiogroup', { name: en.sidebarQuotaStyleLabel })
-    expect(within(quotaStyleGroup).getAllByRole('radio')).toHaveLength(3)
-    fireEvent.click(within(quotaStyleGroup).getByRole('radio', { name: en.sidebarQuotaStyle_gauge }))
+    const dialog = document.querySelector('dialog')!
+    dialog.showModal = () => dialog.setAttribute('open', '')
+    fireEvent.click(screen.getByRole('button', { name: en.editor_customize }))
+    const editor = screen.getByRole('dialog', { name: en.editor_title })
+    fireEvent.click(within(editor).getByRole('button', { name: en.sidebarQuotaStyle_gauge }))
     expect(props.actions.edit).toHaveBeenLastCalledWith('sidebarQuotaStyle', 'gauge')
+    dialog.close = () => {
+      dialog.removeAttribute('open')
+      dialog.dispatchEvent(new Event('close'))
+    }
+    fireEvent.click(within(editor).getByRole('button', { name: en.editor_close }))
+    expect(screen.queryByRole('dialog', { name: en.editor_title })).toBeNull()
+    expect(screen.queryByText(en.editor_current)).toBeNull()
     fireEvent.click(screen.getByRole('switch', { name: en.showComposerUsageLabel }))
     expect(props.actions.edit).toHaveBeenLastCalledWith('showComposerUsage', 'false')
     fireEvent.click(screen.getByRole('switch', { name: en.usagePillBorderLabel }))
     expect(props.actions.edit).toHaveBeenLastCalledWith('usagePillBorder', 'false')
     fireEvent.click(screen.getByRole('button', { name: en.usageAppearanceReset }))
-    expect(props.actions.resetField).toHaveBeenCalledWith('appearanceTheme')
+    expect(props.actions.resetField).toHaveBeenCalledWith('usagePillStyle')
     expect(screen.queryByRole('button', { name: en.save })).toBeNull()
     expect(screen.queryByRole('button', { name: en.discard })).toBeNull()
   })
@@ -623,7 +646,7 @@ describe('console sub-pages', () => {
     expect(screen.getByText(en.groupCacheTimeouts)).toBeTruthy()
     expect(screen.getByText(en.groupRetryPolicy)).toBeTruthy()
     expect(screen.queryByText('Image handling')).toBeNull()
-    expect(screen.queryByText(en.appearanceThemeLabel)).toBeNull()
+    expect(screen.queryByText(en.appearanceGroupComposer)).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: en.advancedResetAll }))
     expect(props.actions.resetField).toHaveBeenCalledWith('baseURL')
     expect(screen.queryByRole('button', { name: en.save })).toBeNull()
@@ -635,7 +658,7 @@ describe('console sub-pages', () => {
       <SettingsPage tab="appearance" {...pagePropsOf({ state: { writable: false } })} />
       <SettingsPage tab="advanced" {...pagePropsOf({ state: { writable: false } })} />
     </>)
-    expect((screen.getByRole('radio', { name: en.appearanceTheme_native }) as HTMLInputElement).disabled).toBe(true)
+    expect((screen.getByRole('radio', { name: en.usagePillStyle_badge }) as HTMLInputElement).disabled).toBe(true)
     expect((screen.getByRole('switch', { name: en.usagePillBorderLabel }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByLabelText(en.baseURLLabel) as HTMLInputElement).disabled).toBe(true)
     expect((screen.getByRole('button', { name: en.usageAppearanceReset }) as HTMLButtonElement).disabled).toBe(true)
@@ -657,7 +680,7 @@ describe('console sub-pages', () => {
     expect(screen.getByRole('link', { name: en.aboutRepo }).getAttribute('href'))
       .toBe('https://github.com/Duskriver/dsh-opencode-go')
     expect(screen.getByRole('link', { name: en.aboutDocs }).getAttribute('href'))
-      .toBe('https://github.com/Duskriver/dsh-opencode-go/blob/main/README.en.md')
+      .toBe('https://github.com/Duskriver/dsh-opencode-go/blob/main/README.md')
     expect(screen.getByRole('link', { name: en.aboutReleases }).getAttribute('href'))
       .toBe('https://github.com/Duskriver/dsh-opencode-go/releases')
     expect(screen.getByText(en.pageStatusOn)).toBeTruthy()
@@ -670,7 +693,7 @@ describe('console sub-pages', () => {
   it('opens the Chinese README for Chinese locales', () => {
     render(<AboutPage {...pagePropsOf()} locale="zh-CN" />)
     expect(screen.getByRole('link', { name: en.aboutDocs }).getAttribute('href'))
-      .toBe('https://github.com/Duskriver/dsh-opencode-go/blob/main/README.md')
+      .toBe('https://github.com/Duskriver/dsh-opencode-go/blob/main/README.zh-CN.md')
   })
 
   it('reports unavailable diagnostics on a bare host', () => {
@@ -758,5 +781,69 @@ describe('console sub-pages', () => {
     })
     expect(document.querySelector('[data-variant="page"]')).not.toBeNull()
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('tracks reactive analyticsReady in AboutPage UI and copied diagnostics', async () => {
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    const analyticsReady = createSnapshotStore(false)
+    const props = pagePropsOf({
+      state: { accounts: accountsStateOf([ACCOUNT]) },
+      readers: { analyticsReady },
+    })
+    render(<AboutPage {...props} />)
+    expect(screen.getAllByText(en.aboutOff)).toHaveLength(1)
+    expect(screen.queryByText(en.aboutOk)).toBeNull()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: en.aboutCopyDiagnostics }))
+    })
+    expect(String(writeText.mock.calls[0]?.[0] ?? '')).toContain('Console history: unavailable')
+
+    await act(async () => { analyticsReady.set(true) })
+    expect(screen.getAllByText(en.aboutOk)).toHaveLength(1)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: en.aboutCopiedDiagnostics }))
+    })
+    expect(String(writeText.mock.calls[1]?.[0] ?? '')).toContain('Console history: available')
+  })
+
+  it('auto-loads the model catalog when OverviewPage opens while models are idle', () => {
+    const props = pagePropsOf({ state: { models: { status: 'idle' } } })
+    render(<OverviewPage {...props} />)
+    expect(props.actions.loadModels).toHaveBeenCalledTimes(1)
+  })
+
+  it('distinguishes credential read failure from loading on OverviewPage', () => {
+    render(<OverviewPage {...pagePropsOf({
+      state: { accounts: accountsStateOf([ACCOUNT], { failure: 'read' }) },
+    })} />)
+    expect(screen.queryByText(new RegExp(en.usageLoading))).toBeNull()
+    expect(screen.getByText(new RegExp(en.accountsStatusUnknown))).toBeTruthy()
+    expect(screen.getByText(en.usageUnavailable)).toBeTruthy()
+  })
+
+  it('suppresses misleading overviewNoReport when there are no accounts, the account is disabled, or service is disabled', () => {
+    const { unmount } = render(<OverviewPage {...pagePropsOf({ state: { accounts: accountsStateOf([]) } })} />)
+    expect(screen.queryByText(en.overviewNoReport)).toBeNull()
+    unmount()
+
+    const { unmount: unmountDisabled } = render(<OverviewPage {...pagePropsOf({
+      state: { accounts: accountsStateOf([{ ...ACCOUNT, enabled: false }]) },
+    })} />)
+    expect(screen.queryByText(en.overviewNoReport)).toBeNull()
+    unmountDisabled()
+
+    const { unmount: unmountOff } = render(<OverviewPage {...pagePropsOf({
+      state: { enabled: false, accounts: accountsStateOf([ACCOUNT]) },
+    })} />)
+    expect(screen.queryByText(en.overviewNoReport)).toBeNull()
+    unmountOff()
+
+    render(<OverviewPage {...pagePropsOf({
+      state: { accounts: accountsStateOf([ACCOUNT]) },
+      readers: { analyticsReady: createSnapshotStore(false) },
+    })} />)
+    expect(screen.queryByText(en.overviewNoReport)).toBeNull()
+    expect(screen.getByText(en.analyticsUnavailable)).toBeTruthy()
   })
 })

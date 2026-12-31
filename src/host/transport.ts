@@ -1,6 +1,7 @@
+import { networkDiagnostic } from './network-errors.ts'
 import { redact } from './redaction.ts'
-import { ProxyAgent, Socks5ProxyAgent, buildConnector, type Dispatcher } from 'undici'
-import { assertProxyURL } from '../shared/contracts.ts'
+import { Dispatcher1Wrapper, ProxyAgent, Socks5ProxyAgent, buildConnector, getGlobalDispatcher, type Dispatcher } from 'undici'
+import { assertProxyURL, DEFAULT_BASE_URL } from '../shared/contracts.ts'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Readable, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -30,6 +31,7 @@ export function bareHostConnector(connector: buildConnector.connector): buildCon
 }
 
 const socksProxyConnector = bareHostConnector(buildConnector({ timeout: 10_000 }))
+const goOrigin = new URL(DEFAULT_BASE_URL).origin
 
 export class ProxyTransport {
   private current: { address: string; dispatcher: Dispatcher } | undefined
@@ -42,7 +44,11 @@ export class ProxyTransport {
     if (!address) { this.retire(); return undefined }
     if (this.current?.address !== address) {
       const url = new URL(address)
-      const dispatcher = url.protocol === 'socks5:' ? new Socks5ProxyAgent(url, { connect: socksProxyConnector }) : new ProxyAgent(address)
+      const agent = url.protocol === 'socks5:'
+        ? new Socks5ProxyAgent(url, { connect: socksProxyConnector })
+        : new ProxyAgent({ uri: address, proxyTunnel: true })
+      // Adapt Node 24 fetch handlers and share the HTTP/1.1 tunnel with WebSocket upgrades.
+      const dispatcher = new Dispatcher1Wrapper(agent)
       this.retire()
       this.current = { address, dispatcher }
     }
@@ -54,6 +60,21 @@ export class ProxyTransport {
     if (!address) { this.retire(); return undefined }
     return async (input, init) => {
       const options: RequestInit & { dispatcher?: Dispatcher } = { ...init, dispatcher: this.dispatcherFor(address) }
+      return globalThis.fetch(input, options)
+    }
+  }
+
+  forInference(baseURL: string, proxyURL?: string): typeof globalThis.fetch {
+    const proxied = this.forProxy(proxyURL)
+    if (proxied) return proxied
+    if (new URL(baseURL).origin !== goOrigin) return globalThis.fetch
+    // Go SSE can reset HTTP/2 streams before headers (#220). As for proxy tunnels,
+    // Undici's v1 wrapper sets allowH2=false and supports both Node 24 and 26 fetch.
+    // Keep the host's dispatcher (including its proxy settings) and connection pool.
+    return (input, init) => {
+      const options: RequestInit & { dispatcher: Dispatcher } = {
+        ...init, dispatcher: new Dispatcher1Wrapper(getGlobalDispatcher()),
+      }
       return globalThis.fetch(input, options)
     }
   }
@@ -94,9 +115,10 @@ function retryableTransportFailure(error: unknown): boolean {
 }
 
 export function transportFailure(error: unknown): string {
-  const { timeout, code } = transportCause(error)
+  const { timeout } = transportCause(error)
   if (timeout) return 'request timed out or was aborted'
-  return code && /^[A-Z][A-Z0-9_]+$/.test(code) ? 'network error (' + code + ')' : 'network request failed'
+  const code = networkDiagnostic(error)?.code
+  return code ? 'network error (' + code + ')' : 'network request failed'
 }
 
 export async function fetchJsonResponse(

@@ -21,6 +21,7 @@ export interface DirectoryModel {
   contextWindow: number
   maxTokens: number
   input: ('text' | 'image')[]
+  imageMediaTypes?: readonly string[]
   price?: GoModelPrice
   efforts: readonly string[]
   disableThinking?: boolean
@@ -83,10 +84,10 @@ function readEndpoint(data: Record<string, unknown>, baseURL: string, protocolOv
     : []
   // The official Flash route supports disabled thinking even when the listing omits its toggle.
   const flash = baseURL === DEFAULT_BASE_URL && data.id === 'deepseek-v4.1-flash'
+  const chatToggle = api === 'chat-completions' && reasoning.toggle === true && !efforts.includes('none')
   const messagesToggle = api === 'messages' && reasoning.toggle === true
-  const disableThinking = reasoning.supported === true && (messagesToggle
-    || api === 'chat-completions' && (flash || data.family === 'deepseek' && reasoning.toggle === true))
-  if ((flash || messagesToggle) && disableThinking && !efforts.includes('off')) efforts.unshift('off')
+  const disableThinking = reasoning.supported === true && (messagesToggle || chatToggle || api === 'chat-completions' && flash)
+  if (disableThinking && !efforts.includes('off')) efforts.unshift('off')
   const { min, max } = record(reasoning.budget)
   const mandatoryBudget = reasoning.supported === true && reasoning.toggle !== true && !efforts.length
     && (api === 'messages' || api === 'generate-content' || api === 'chat-completions' && data.family === 'qwen')
@@ -116,6 +117,21 @@ function listingRows(body: unknown) {
   return { rows, warning }
 }
 
+function readImageMediaTypes(rawInput: unknown): readonly string[] | undefined {
+  if (!Array.isArray(rawInput)) return undefined
+  const normalized = rawInput
+    .filter((item): item is string => typeof item === 'string')
+    .map(item => item.trim().toLowerCase().split(';')[0]!.trim())
+    .filter(item => item.length > 0)
+  if (normalized.includes('image') || normalized.includes('image/*')) return undefined
+  const mediaTypes = [...new Set(
+    normalized
+      .filter(item => item.startsWith('image/'))
+      .map(item => item === 'image/jpg' ? 'image/jpeg' : item),
+  )]
+  return mediaTypes.length > 0 ? mediaTypes : undefined
+}
+
 export function readModelDirectory(body: unknown, baseURL: string, protocolOverrides?: GoProtocolOverrides): ModelDirectory {
   const models = new Map<string, DirectoryModel>(), details = new Map<string, ModelDetails>(), errors = new Map<string, string>()
   const { rows, warning } = listingRows(body)
@@ -123,7 +139,9 @@ export function readModelDirectory(body: unknown, baseURL: string, protocolOverr
     if (data.type !== 'chat') continue
     const id = data.id as string, pricing = readModelCost(data.cost)
     if (details.has(id)) continue
-    const input = normalizeInputModalities(record(data.modalities).input)
+    const rawInput = record(data.modalities).input
+    const input = normalizeInputModalities(rawInput)
+    const imageMediaTypes = readImageMediaTypes(rawInput)
     const goMonthlyUsage = parseGoMonthlyUsage(record(record(data.go).monthly_usage).go)
     details.set(id, { deprecated: data.status === 'deprecated' || data.deprecated === true,
       ...validReleaseDate(data.release_date) ? { releaseDate: data.release_date } : {},
@@ -138,6 +156,7 @@ export function readModelDirectory(body: unknown, baseURL: string, protocolOverr
         id, name: typeof data.name === 'string' && data.name.length > 0 ? data.name : id,
         ...route, baseURL: modelBaseURL(route.api, baseURL, route.api === declaredApi ? endpoint.base_url : undefined),
         input: input.filter((modality): modality is 'text' | 'image' => modality === 'text' || modality === 'image'),
+        ...imageMediaTypes === undefined ? {} : { imageMediaTypes },
         contextWindow: positiveInteger(record(data.limit).context, 'context limit'),
         maxTokens: positiveInteger(record(data.limit).output, 'output limit'),
         // Free short-lived cache writes can hide a paid longer TTL.

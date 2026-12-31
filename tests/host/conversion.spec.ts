@@ -5,6 +5,7 @@ import {
   type ImageAttachmentRef,
 } from '@deepseek-ai/dsh-attachment'
 import {
+  BlockAssembler,
   createAssistantMessage,
   createMessage,
   createSystemMessage,
@@ -14,10 +15,12 @@ import {
   ToolCallId,
   type ContentBlock,
 } from '@deepseek-ai/dsh-llm'
+import { AssistantStreamAccumulator } from '@deepseek-ai/dsh-llm/assistant-stream'
 import { AIError, Message, type StreamEvent, type Usage } from '@opencode/ai'
 import { mapUsage, toContext, toStreamChunks } from '../../src/host/llm/conversion.ts'
+import { defaultGoRetryPolicy } from '../../src/shared/contracts.ts'
 import type { ImageRequestContext } from '../../src/host/llm/images.ts'
-import { contextBudget } from '../../src/host/llm/replay.ts'
+import { contentKey, contextBudget } from '../../src/host/llm/replay.ts'
 import { requestOf } from '../support/host.ts'
 
 const convert = (options: ReturnType<typeof requestOf>, access?: ImageRequestContext) =>
@@ -58,6 +61,67 @@ describe('OpenCode stream outcomes', () => {
       .toEqual([{ type: 'finish', reason: { kind: 'error', failure: { code, message: expect.any(String) } }, replayState: expect.any(Object) }])
   })
 
+  it.each(['', '  \n\t', '\u200b\u200c\u200d\ufeff', ' \u2060\ufe0f\n'])('rejects blank text %j on stop and retains usage', async text => {
+    const message = Message.assistant([{ type: 'text', text }])
+    const result = await chunks(
+      { type: 'text-start', id: 't' },
+      { type: 'text-end', id: 't', text },
+      { type: 'finish', reason: 'stop', usage: { totalTokens: 5 }, message },
+    )
+    expect(result.slice(-2)).toMatchObject([
+      { type: 'usage', usage: { totalTokens: 5 } },
+      { type: 'finish', reason: { kind: 'error', failure: { code: 'EMPTY_RESPONSE' } } },
+    ])
+  })
+
+  it.each(['stop', 'tool-calls'])('accepts a tool call alongside reasoning on %s', async reason => {
+    const message = Message.assistant([
+      { type: 'reasoning', text: 'plan' },
+      { type: 'tool-call', id: 'a', name: 'probe', input: {} },
+    ])
+    const result = await chunks(
+      { type: 'reasoning-start', id: 'r' },
+      { type: 'reasoning-end', id: 'r', text: 'plan' },
+      { type: 'tool-call', id: 'a', name: 'probe', input: {} },
+      { type: 'finish', reason, message },
+    )
+    const assembler = new BlockAssembler()
+    for (const chunk of result) assembler.push(chunk)
+    expect(assembler.blocks()).toMatchObject([{ type: 'reasoning' }, { type: 'tool-call', name: 'probe' }])
+    expect(assembler.finish.kind).toBe('tool-calls')
+  })
+
+  it.each([
+    { reason: 'stop', message: Message.assistant('summary only') },
+    { reason: 'tool-calls', message: Message.assistant([{ type: 'tool-call', id: 'a', name: 'probe', input: {} }]) },
+  ])('rejects $reason when only the finish summary contains output', async ({ reason, message }) => {
+    const assembler = new BlockAssembler()
+    for (const chunk of await chunks({ type: 'finish', reason, message })) assembler.push(chunk)
+    expect(assembler.blocks()).toEqual([])
+    expect(assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'EMPTY_RESPONSE' } })
+  })
+
+  it('does not count a tool call present only in the finish summary after streamed reasoning', async () => {
+    const result = await chunks(
+      { type: 'reasoning-start', id: 'r' },
+      { type: 'reasoning-end', id: 'r', text: 'plan' },
+      { type: 'finish', reason: 'tool-calls', message: Message.assistant([
+        { type: 'tool-call', id: 'a', name: 'probe', input: {} },
+      ]) },
+    )
+    expect(result.at(-1)).toMatchObject({ reason: { kind: 'error', failure: { code: 'EMPTY_RESPONSE' } } })
+  })
+
+  it('rejects tool-calls with no blocks', async () => {
+    expect((await chunks({ type: 'finish', reason: 'tool-calls', message: Message.assistant([]) })).at(-1))
+      .toMatchObject({ reason: { kind: 'error', failure: { code: 'EMPTY_RESPONSE' } } })
+  })
+
+  it('maps stream finish reason content-filter to CONTENT_REFUSED', async () => {
+    expect(await chunks({ type: 'finish', reason: 'content-filter', usage: { totalTokens: 0 }, message: Message.assistant([]) }))
+      .toEqual([{ type: 'finish', reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED', message: expect.any(String) } }, replayState: expect.any(Object) }])
+  })
+
   it.each(['text-delta', 'text-end', 'reasoning-delta', 'reasoning-end', 'tool-input-delta'])(
     'returns a protocol failure for an orphan %s without exposing its payload', async type => {
       const result = await chunks({ type, id: 'private-id', text: 'private-text' })
@@ -96,6 +160,156 @@ describe('OpenCode stream outcomes', () => {
       { index: 2, block: { type: 'tool-call', arguments: '{"x":1}' } },
     ])
     expect(result.at(-1)).toMatchObject({ reason: { kind: 'tool-calls' } })
+  })
+
+  it('fails with INVALID_TOOL_ARGUMENTS on tool-input-error without emitting tool-call block-end or replayState', async () => {
+    const result = await chunks(
+      { type: 'reasoning-start', id: 'r1' },
+      { type: 'reasoning-delta', id: 'r1', text: 'plan' },
+      { type: 'reasoning-end', id: 'r1' },
+      { type: 'tool-input-start', id: 'c1', name: 'bash' },
+      { type: 'tool-input-delta', id: 'c1', text: '{"cmd": "ls' },
+      { type: 'tool-input-error', id: 'c1', name: 'bash', raw: '{"cmd": "ls' },
+      {
+        type: 'finish',
+        reason: 'tool-calls',
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        message: Message.assistant([{ type: 'reasoning', text: 'plan' }]),
+      },
+    )
+    expect(result.some(c => c.type === 'block-end' && c.block.type === 'tool-call')).toBe(false)
+    expect(result).toContainEqual({ type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } })
+    const finish = result.at(-1)
+    expect(finish).toMatchObject({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: { code: 'INVALID_TOOL_ARGUMENTS', message: expect.stringContaining('bash') },
+      },
+    })
+    expect(finish).not.toHaveProperty('replayState')
+
+    const assembler = new BlockAssembler()
+    for (const chunk of result) assembler.push(chunk)
+    expect(assembler.finish).toMatchObject({
+      kind: 'error',
+      failure: { code: 'INVALID_TOOL_ARGUMENTS', message: expect.stringContaining('bash') },
+    })
+    expect(assembler.usage).toEqual({ inputTokens: 10, outputTokens: 5, totalTokens: 15 })
+    expect(assembler.replayState).toBeUndefined()
+  })
+
+  it('fails cleanly with INVALID_TOOL_ARGUMENTS on an orphan tool-input-error without tool-input-start', async () => {
+    const result = await chunks(
+      { type: 'tool-input-error', id: 'orphan-1', name: 'read_file', raw: '{bad' },
+      {
+        type: 'finish',
+        reason: 'tool-calls',
+        usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+        message: Message.assistant([]),
+      },
+    )
+    expect(result.some(c => c.type === 'block-end' && c.block.type === 'tool-call')).toBe(false)
+    expect(result).toContainEqual({ type: 'usage', usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 } })
+    const finish = result.at(-1)
+    expect(finish).toMatchObject({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: { code: 'INVALID_TOOL_ARGUMENTS', message: expect.stringContaining('read_file') },
+      },
+    })
+    expect(finish).not.toHaveProperty('replayState')
+
+    const assembler = new BlockAssembler()
+    for (const chunk of result) assembler.push(chunk)
+    expect(assembler.finish).toMatchObject({
+      kind: 'error',
+      failure: { code: 'INVALID_TOOL_ARGUMENTS' },
+    })
+  })
+
+  it('includes INVALID_TOOL_ARGUMENTS and STREAM_CLOSED in defaultGoRetryPolicy retryableCodes', () => {
+    expect(defaultGoRetryPolicy().retryableCodes).toContain('INVALID_TOOL_ARGUMENTS')
+    expect(defaultGoRetryPolicy().retryableCodes).toContain('STREAM_CLOSED')
+  })
+
+  it('strips explicit undefined and non-JSON values from finish replayState so DSH stream accumulation accepts it', async () => {
+    class CustomMeta {
+      kept = 'ok'
+      dropped = undefined
+    }
+    const circular: Record<string, unknown> = { ok: true }
+    circular.self = circular
+    const events: unknown[] = [
+      { type: 'reasoning-start', id: '0' },
+      { type: 'reasoning-delta', id: '0', text: 'plan' },
+      { type: 'reasoning-end', id: '0' },
+      { type: 'tool-call', id: 'call-1', name: 'lookup', input: { q: 'a' } },
+      { type: 'text-start', id: '2' },
+      { type: 'text-delta', id: '2', text: 'done' },
+      { type: 'text-end', id: '2' },
+      {
+        type: 'finish',
+        reason: 'tool-calls',
+        message: Message.assistant([
+          { type: 'reasoning', text: 'plan', native: { google: { interactionSignature: 'sig-1', omitted: undefined } } },
+          { type: 'tool-call', id: 'call-1', name: 'lookup', input: { q: 'a' }, native: { google: { interactionSignature: undefined } } },
+          {
+            type: 'text',
+            text: 'done',
+            native: {
+              anthropic: { blockType: 'web_search_tool_result', result: {}, nullable: null },
+              custom: { negZero: -0, badNum: Number.NaN, list: [1, undefined, -0], meta: new CustomMeta(), circular },
+            },
+          },
+        ]),
+      },
+    ]
+    async function* stream() { yield* events as StreamEvent[] }
+    const result = await Array.fromAsync(toStreamChunks(stream(), 'interactions', { model: 'gemini-4-argon', provider: 'dsh-opencode-go', apiKey: 'fixture-key' }))
+    const accumulator = new AssistantStreamAccumulator()
+    result.forEach((chunk, index) => accumulator.push({ time: index + 1, chunk }))
+
+    const finish = result.at(-1)
+    expect(finish?.type).toBe('finish')
+    const blocks = (finish as Extract<typeof finish, { type: 'finish' }>).replayState?.blocks as Record<string, unknown>[]
+    expect(blocks).toHaveLength(3)
+    expect(blocks[0]).toEqual({ type: 'reasoning', native: { google: { interactionSignature: 'sig-1' } } })
+    expect(blocks[1]).toEqual({ type: 'tool-call' })
+    expect(Object.hasOwn(blocks[1]!, 'native')).toBe(false)
+    expect(blocks[2]).toEqual({
+      type: 'text',
+      native: {
+        anthropic: { blockType: 'web_search_tool_result', result: {}, nullable: null },
+        custom: { negZero: 0, badNum: null, list: [1, null, 0], meta: { kept: 'ok' }, circular: { ok: true } },
+      },
+    })
+  })
+
+  it('omits undefined signature keys in GeminiSegments across unsigned and signed thought parts', async () => {
+    const events: unknown[] = [
+      { type: 'raw', data: { candidates: [{ content: { parts: [{ thought: true, text: 'part-1 ' }] } }] } },
+      { type: 'raw', data: { candidates: [{ content: { parts: [{ thought: true, text: 'part-1b ' }] } }] } },
+      { type: 'raw', data: { candidates: [{ content: { parts: [{ thought: true, text: 'part-2', thoughtSignature: 'sig-2' }] } }] } },
+      { type: 'reasoning-start', id: '0' },
+      { type: 'reasoning-delta', id: '0', text: 'part-1 part-1b part-2' },
+      { type: 'reasoning-end', id: '0' },
+      {
+        type: 'finish',
+        reason: 'stop',
+        message: Message.assistant([{ type: 'reasoning', text: 'part-1 part-1b part-2' }]),
+      },
+    ]
+    async function* stream() { yield* events as StreamEvent[] }
+    const result = await Array.fromAsync(toStreamChunks(stream(), 'generate-content', { model: 'gemini-4-argon', provider: 'dsh-opencode-go', apiKey: 'fixture-key' }))
+    const accumulator = new AssistantStreamAccumulator()
+    result.forEach((chunk, index) => accumulator.push({ time: index + 1, chunk }))
+
+    const finish = result.at(-1) as Extract<typeof result[number], { type: 'finish' }>
+    const segments = (finish.replayState?.blocks as { segments?: Record<string, unknown>[] }[])[0]?.segments
+    expect(segments).toEqual([{ length: 15 }, { length: 6, signature: 'sig-2' }])
+    expect(Object.hasOwn(segments![0]!, 'signature')).toBe(false)
   })
 })
 
@@ -203,6 +417,35 @@ describe('current history roles and durable replay', () => {
     expect(result.messages[0]?.content[1]).toMatchObject({ text: 'checking' })
   })
 
+  it.each([
+    ['compatible-responses', 'openai'],
+    ['compatible-responses', 'openai-compatible'],
+    ['responses', 'openai'],
+    ['responses', 'openai-compatible'],
+  ] as const)('aligns %s replay native metadata from %s across transport keys', async (api, sourceKey) => {
+    const { model, provider } = requestOf()
+    const content = [
+      { type: 'reasoning' as const, text: 'think' },
+      { type: 'text' as const, text: 'checking' },
+      { type: 'tool-call' as const, id: callId, name: 'lookup', arguments: '{"path":"a.txt"}' },
+    ]
+    const blocks = [
+      { type: 'reasoning', native: { [sourceKey]: { itemId: 'rs_1', reasoningEncryptedContent: 'CIPHER_1' } } },
+      { type: 'text', native: { [sourceKey]: { itemId: 'msg_1', phase: 'final_answer' } } },
+      { type: 'tool-call', native: { [sourceKey]: { itemId: 'fc_1' } } },
+    ]
+    const previous = createAssistantMessage({
+      content,
+      source: { model, provider, replayState: { response: { kind: 'opencode-ai', version: 1, api, model, provider, contentKey: contentKey(content) }, blocks } },
+    })
+    const result = await toContext(requestOf({ messages: [previous] }), api)
+    expect(result.messages[0]?.content).toMatchObject([
+      { type: 'reasoning', native: { openai: blocks[0]!.native[sourceKey], 'openai-compatible': blocks[0]!.native[sourceKey] } },
+      { type: 'text', native: { openai: blocks[1]!.native[sourceKey], 'openai-compatible': blocks[1]!.native[sourceKey] } },
+      { type: 'tool-call', native: { openai: blocks[2]!.native[sourceKey], 'openai-compatible': blocks[2]!.native[sourceKey] } },
+    ])
+  })
+
   it.each(['text', 'images'] as const)('rejects unsupported history and deferred tools before I/O on the %s path', async mode => {
     for (const options of [
       requestOf({ messages: [{ role: 'developer', content: [], source: { kind: 'plugin', plugin: 'test' } } as never] }),
@@ -305,5 +548,70 @@ describe('image attachments and durable offloading', () => {
     await started.promise
     controller.abort(new Error('cancel image read'))
     expect(await outcome).toBe(controller.signal.reason)
+  })
+})
+
+describe('context budget replay anchors', () => {
+  const { model, provider } = requestOf()
+  const content = [{ type: 'text' as const, text: 'answer' }]
+  const usage = { input: 1_779, output: 1_487, cacheRead: 797_440, cacheWrite: 0, totalTokens: 800_706 }
+  const user = (length: number) => createUserMessage({
+    content: [{ type: 'text', text: 'u'.repeat(length) }], source: { kind: 'plugin', plugin: 'test' },
+  })
+  const assistant = (contextChars: number | undefined, text = 'answer') => createAssistantMessage({
+    content: [{ type: 'text', text }],
+    source: {
+      model, provider,
+      replayState: {
+        response: {
+          kind: 'opencode-ai', version: 1, api: 'chat-completions', model, provider,
+          contentKey: contentKey(content), usage,
+          ...(contextChars === undefined ? {} : { contextChars }),
+        },
+        blocks: [{ type: 'text' }],
+      },
+    },
+  })
+  const budget = (messages: GenerateOptions['messages']) => contextBudget(requestOf({ system: '', tools: [], messages }))
+
+  it('keeps the last measured usage when tool-result pruning shrinks earlier content', () => {
+    // Recorded anchor: 1_942_408 chars / 800_706 tokens. The pruner removes
+    // 43_975 chars and a 601-char tool result is appended: 1_899_034 chars.
+    // The plain chars/4 fallback (474_759) underestimates the prompt by
+    // 315_104 tokens; the anchor-projected estimate stays at 789_863 tokens.
+    const afterPrune = budget([user(1_898_425), assistant(1_942_408), user(601)])
+    expect(afterPrune).toEqual({ chars: 1_899_034, tokens: 789_863 })
+    // Two new user messages (+332 chars) before the next retry.
+    expect(budget([user(1_898_425), assistant(1_942_408), user(601), user(332)]))
+      .toEqual({ chars: 1_899_366, tokens: 789_946 })
+  })
+
+  it('keeps the original estimate when the recorded anchor still matches', () => {
+    expect(budget([user(1_942_400), assistant(1_942_408)])).toEqual({ chars: 1_942_408, tokens: 800_706 })
+  })
+
+  it.each([
+    ['an edited assistant response', () => [user(1_942_400), assistant(1_942_408, 'edited answer')] as GenerateOptions['messages']],
+    ['a legacy record without contextChars', () => [user(1_942_400), assistant(undefined)] as GenerateOptions['messages']],
+  ])('falls back to char density for %s', (_label, messages) => {
+    const result = budget(messages())
+    expect(result.tokens).toBe(Math.ceil(result.chars / 4))
+  })
+
+  it('does not let the anchor projection undercut the char-density floor', () => {
+    const low = createAssistantMessage({
+      content: [{ type: 'text', text: 'answer' }],
+      source: {
+        model, provider,
+        replayState: {
+          response: {
+            kind: 'opencode-ai', version: 1, api: 'chat-completions', model, provider,
+            contentKey: contentKey(content), usage: { ...usage, totalTokens: 1_000 }, contextChars: 1_942_408,
+          },
+          blocks: [{ type: 'text' }],
+        },
+      },
+    })
+    expect(budget([user(1_898_425), low, user(601)])).toEqual({ chars: 1_899_034, tokens: 474_759 })
   })
 })

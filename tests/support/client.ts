@@ -113,8 +113,21 @@ export function acceptFormWrites<T>(host: ReturnType<typeof createConfigForm<T>>
     const user = { ...snapshot.user as object } as Record<string, unknown>
     for (const op of ops) {
       const field = op.path[0]!
-      if (op.path.length === 2 && op.op === 'set') {
-        for (const doc of [value, user]) doc[field] = { ...doc[field] as object, [op.path[1]!]: structuredClone(op.value) }
+      if (op.path.length === 2) {
+        const key = op.path[1]!
+        const nextUser = { ...user[field] as Record<string, unknown> }
+        const nextValue = { ...value[field] as Record<string, unknown> }
+        const baseMap = (snapshot.base as Record<string, unknown> | undefined)?.[field] as Record<string, unknown> | undefined
+        if (op.op === 'set') {
+          nextUser[key] = structuredClone(op.value)
+          nextValue[key] = structuredClone(op.value)
+        } else {
+          delete nextUser[key]
+          if (baseMap && Object.prototype.hasOwnProperty.call(baseMap, key)) nextValue[key] = structuredClone(baseMap[key])
+          else delete nextValue[key]
+        }
+        user[field] = nextUser
+        value[field] = nextValue
         continue
       }
       if (op.path.length !== 1) throw new Error('Unsupported fixture path')
@@ -152,20 +165,25 @@ export function sectionStateOf(overrides: Partial<OpencodeGoSectionState> = {}):
     sidebarEntry: true,
     sidebarEntryFailed: false,
     writeFailed: undefined,
-    appliedAppearanceTheme: 'native',
     autoEnableNewModels: true,
     knownModelIds: [],
     deferredModelIds: [],
     modelVisibility: {},
+    modelDefaultEffort: {},
+    modelContextWindows: {},
+    modelBudgetSaving: false,
     pickerSaving: false,
     pickerFailed: false,
+    effortFailed: false,
     enabledFailed: false,
     usageDisplay: field('auto'),
     usagePillStyle: field('badge'),
+    usagePanelStyle: field('precision'),
     usagePillBorder: field('true'),
-    appearanceTheme: field('native'),
+    usagePillMonthlyBorder: field('alert'),
     showSidebarQuota: field('false'),
     showComposerUsage: field('true'),
+    sidebarQuotaModules: field('[]'),
     sidebarQuotaStyle: field('segmented'),
     showModelMultiplier: field('true'),
     transport: field('websocket'),
@@ -177,9 +195,10 @@ export function sectionStateOf(overrides: Partial<OpencodeGoSectionState> = {}):
     requestPreparationTimeoutMs: field('60000'),
     requestTimeoutMs: field('1800000'),
     retryMode: field('normal'),
-    retryMaxRetries: field('5'),
-    retryMaxDelayMs: field('30000'),
-    retryInitialDelayMs: 500,
+    retryMaxRetries: field('10'),
+    retryMaxDelayMs: field('10000'),
+    retryStreamClosed: field('true'),
+    retryInitialDelayMs: 2_000,
     models: { status: 'idle' },
     accounts: accountsStateOf([]),
     ...overrides,
@@ -224,6 +243,8 @@ export function sectionActions() {
     setSidebarEntry: vi.fn(),
     setAutoEnableNewModels: vi.fn(),
     setModelEnabled: vi.fn(),
+    setModelDefaultEffort: vi.fn(async () => true),
+    setModelContextWindow: vi.fn(async () => true),
     loadAccounts: vi.fn(),
     addAccount: vi.fn(async () => true),
     resetAddition: vi.fn(),
@@ -240,7 +261,19 @@ export function openBatchMenu(): void {
 }
 
 export function openFilterSortMenu(): void {
-  openMenu(en.modelsFilterSortLabel)
+  const trigger = document.querySelector<HTMLButtonElement>('button[aria-controls="opencode-go-model-filter-menu"]')
+  if (!trigger) throw new Error('Filter & sort trigger not found')
+  if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger)
+}
+
+export function openModelPreferences(name: string = en.modelPreferences): void {
+  const trigger = screen.getByRole('button', { name })
+  if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger)
+}
+
+export function openModelBudgetTab(name: string = en.modelTabBudgetLabel): void {
+  const tab = screen.getByRole('tab', { name })
+  if (tab.getAttribute('aria-selected') !== 'true') fireEvent.click(tab)
 }
 
 function openMenu(name: string): void {

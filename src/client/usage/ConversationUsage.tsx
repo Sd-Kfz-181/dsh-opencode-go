@@ -1,9 +1,7 @@
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/client'
-import { attachReasoningMemory } from '../models/reasoning-selection.ts'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { useLayoutEffect, useRef, useState } from 'react'
-import { enabledAccounts, type GoSessionAccount, type OpencodeGoSettings } from '../../shared/contracts.ts'
+import { accountModeOf, visibleAccounts, enabledAccounts, type GoSessionAccount, type OpencodeGoSettings } from '../../shared/contracts.ts'
 import type { createSessionRemote } from '../remotes.ts'
 import { useSettingsSnapshot } from './usage-shared.tsx'
 import { UsagePill, type UsagePillProps } from './UsagePill.tsx'
@@ -18,16 +16,10 @@ export function createConversationUsage(sessions: ReturnType<typeof createSessio
   const mountedComposers = new Map<object, Conversation>()
   const publishConversation = () => activeConversation.set([...mountedComposers.values()].at(-1))
 
-  function ConversationUsage({ sessionId, selectionDirectory, ...props }: UsagePillProps & {
-    sessionId: string; selectionDirectory?: ModelDirectory
-  }) {
+  function ConversationUsage({ sessionId, ...props }: UsagePillProps & { sessionId: string }) {
     const version = useRef(0)
     const [snapshot, setSnapshot] = useState<Conversation>()
     const config = useSettingsSnapshot(settings)
-    const active = config.status === 'ready' && config.value?.enabled !== false
-    useLayoutEffect(() => {
-      if (active && selectionDirectory) return attachReasoningMemory(selectionDirectory)
-    }, [active, selectionDirectory])
     const follow = config.status === 'ready' && config.value?.enabled !== false
       && (config.value?.usageDisplay !== 'off' || config.value.showSidebarQuota === true || config.value.showComposerUsage !== false)
     useLayoutEffect(() => {
@@ -48,15 +40,24 @@ export function createConversationUsage(sessions: ReturnType<typeof createSessio
       }
     }, [sessionId, follow])
 
+    const single = accountModeOf(config.value ?? {}) === 'single'
+    const writable = config.writable && config.status === 'ready'
     const select = async (ref: string): Promise<boolean> => {
       const current = settings.getSnapshot()
-      if (!current.writable || !enabledAccounts(current.value ?? {}).some(account => account.apiKeyEnv === ref)) return false
+      const cfg = current.value ?? {}
+      if (single !== (accountModeOf(cfg) === 'single') || (single && !current.writable)) return false
+      const accounts = single ? visibleAccounts(cfg) : enabledAccounts(cfg)
+      if (!accounts.some(account => account.apiKeyEnv === ref)) return false
       const request = ++version.current
-      try { return await sessions.select(sessionId, ref) && request === version.current }
-      catch { return false }
+      try {
+        const applied = await (single ? sessions.changeGlobal({ kind: 'select-single-account', ref }) : sessions.select(sessionId, ref))
+        return applied && request === version.current
+      } catch { return false }
     }
     const account = snapshot?.id === sessionId ? snapshot.account : undefined
-    return <UsagePill {...props} sessionId={sessionId} sessionAccount={account} selectAccount={select} />
+    return <UsagePill {...props} sessionId={sessionId} sessionAccount={account}
+      selectAccount={!single || writable ? select : undefined}
+      enableSmartRouting={single && writable ? () => sessions.changeGlobal({ kind: 'set-account-mode', mode: 'smart' }) : undefined} />
   }
   return { activeConversation, ConversationUsage }
 }

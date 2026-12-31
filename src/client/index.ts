@@ -8,7 +8,6 @@ import { mountPluginStyles } from './plugin-styles.ts'
 import { ComposerUsage } from './usage/ComposerUsage.tsx'
 import { forgetQuotaPeriod } from './usage/SidebarQuotaCard.tsx'
 import { createConversationUsage } from './usage/ConversationUsage.tsx'
-import { cleanDelistedModels } from './models/reasoning-memory.ts'
 import { hostSchemeOf } from './theme/host-scheme.ts'
 import { createGoRemotes, createUsageWatcher } from './remotes.ts'
 import { PROFILE_ENTRY_ID, goRemote } from '../shared/contracts.ts'
@@ -68,7 +67,6 @@ export function apply(ctx: Context): void {
 
 function mountWeb(ctx: Context, settings: ConfigForm<OpencodeGoSettings>, mounted: Promise<unknown>): void {
   const remote = createGoRemotes(ctx, mounted, () => settings.getSnapshot().value)
-  ctx.effect(() => remote.catalog.subscribe(() => cleanDelistedModels(remote.catalog.getSnapshot())))
   const { readers, probeConnection } = remote
   const controller = new OpencodeGoSectionController(settings, remote)
   ctx.effect(() => () => controller.dispose())
@@ -113,7 +111,14 @@ function mountWeb(ctx: Context, settings: ConfigForm<OpencodeGoSettings>, mounte
       if (!result.ok) throw result.error
       return result.value
     },
+    openConsole: () => openPage('overview'),
     openSettings: () => openOpencodeGoSettings({ label: t('nav') }),
+  }
+
+  const pageOpen = {
+    subscribe: page.subscribe,
+    isAvailable: page.registered,
+    open: () => { openPage() },
   }
 
   // slots.inject owns normal teardown, including a declaration that disappears and returns.
@@ -126,7 +131,7 @@ function mountWeb(ctx: Context, settings: ConfigForm<OpencodeGoSettings>, mounte
     }), () => t('nav'), hostScheme),
     ctx.slots.inject('settings.section', () => ctx.slots.register({
       name: 'settings.section', id: SETTINGS_SECTION_ID, order: 20, label: () => t('nav'),
-      inject: () => ({ ...face(), ...(page.registered() ? { openPage } : {}) }),
+      inject: () => ({ ...face(), ...(page.registered() ? { openPage } : {}), pageOpen }),
     }, OpencodeGoSection)),
     ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
       name: 'sidebar.footer.action', id: 'opencode-go-sidebar-quota', order: 1000,
@@ -156,19 +161,13 @@ function mountWeb(ctx: Context, settings: ConfigForm<OpencodeGoSettings>, mounte
     slots.add(dispose)
     child.effect(() => () => { slots.delete(dispose) })
   })
-  ctx.inject(['modelDirectories', 'sessions'], child => {
+  ctx.inject(['modelDirectories'], child => {
     if (isDshGoIslandContext()) return
     const dispose = child.slots.inject('conversation.input.right', () => child.slots.register({
       name: 'conversation.input.right', id: 'opencode-go-usage', order: 1000,
-      inject: sessionId => {
-        const directory = child.modelDirectories.directoryFor(sessionId as SessionId)
-        const sessions = (child as unknown as { sessions?: { subagentAddress?(id: SessionId): unknown } }).sessions
-        return {
-          ...usageProps, sessionId: String(sessionId), directory: directory.store,
-          selectionDirectory: sessions?.subagentAddress && sessions.subagentAddress(sessionId as SessionId) === undefined
-            ? directory : undefined,
-        }
-      },
+      inject: sessionId => ({
+        ...usageProps, sessionId: String(sessionId), directory: child.modelDirectories.directoryFor(sessionId as SessionId).store,
+      }),
     }, ConversationUsage))
     slots.add(dispose)
     child.effect(() => () => { slots.delete(dispose) })
@@ -187,6 +186,10 @@ function registerSidebarPage(
 ) {
   const t = ctx.locale.bind(NS)
   let leave: (() => void) | undefined
+  const listeners = new Set<() => void>()
+  const notify = () => {
+    for (const listener of listeners) listener()
+  }
   const dispose = ctx.slots.inject('sidebar.panellist', () => {
     const sync = () => {
       if (settings.getSnapshot().value?.sidebarEntry !== true) {
@@ -207,11 +210,20 @@ function registerSidebarPage(
         } catch {}
         row()
         main()
+        notify()
       }
+      notify()
     }
     sync()
     const stop = settings.subscribe(sync)
     return () => { stop(); leave?.() }
   })
-  return { registered: () => leave !== undefined, dispose }
+  return {
+    registered: () => leave !== undefined,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose,
+  }
 }
